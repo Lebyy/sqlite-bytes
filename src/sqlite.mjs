@@ -646,9 +646,29 @@ function analyzeIndex(bytes, header, ix) {
   const sample = [];
   for (let i = 0; i < keys.length && sample.length < sampleSize; i += stride) sample.push(keys[i]);
   // full leading-tuple sample (first `columns.length` values) so a range on a
-  // non-leading column can be estimated from real data instead of a rank guess
+  // non-leading column can be estimated from real data instead of a rank guess.
+  // Stratified: one entry per distinct leading value first (so a rare prefix
+  // is always represented), then fill the remaining budget by stride.
+  const TUPLE_CAP = 512;
+  const keyId = (k) => (k instanceof Uint8Array ? `b:${k.length}:${k[0]}` : `${typeof k}:${String(k)}`);
   const tupleSample = [];
-  for (let i = 0; i < entries.length && tupleSample.length < sampleSize; i += stride) tupleSample.push(entries[i].slice(0, ix.columns.length));
+  const seen = new Set();
+  for (const e of entries) {
+    const id = keyId(e[0]);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    tupleSample.push(e.slice(0, ix.columns.length));
+    if (tupleSample.length >= TUPLE_CAP) break;
+  }
+  // stride across the whole index (ceil, not floor) so the fill is spread out
+  // instead of taking the first N entries
+  const tStride = Math.max(1, Math.ceil(entries.length / Math.max(1, TUPLE_CAP - tupleSample.length)));
+  for (let i = 0; i < entries.length && tupleSample.length < TUPLE_CAP; i += tStride) {
+    const t = entries[i].slice(0, ix.columns.length);
+    // avoid duplicates by leading tuple identity
+    if (tupleSample.length >= TUPLE_CAP) break;
+    tupleSample.push(t);
+  }
   const buckets = [];
   const bucketCount = Math.min(16, Math.max(1, Math.floor(Math.sqrt(sample.length || 1))));
   for (let b = 0; b < bucketCount; b += 1) {

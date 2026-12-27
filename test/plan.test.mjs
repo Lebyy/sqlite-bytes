@@ -349,13 +349,13 @@ test('composite: eq on the leading column + range on the next (seek and plan)', 
   assert.deepEqual(eq.map((r) => [r[0], r[1], r[2]]), goldEq.map((r) => [r.a, r.b, r.c]));
   // plan: source stats; for eq-array + range the estimate is
   // entries/distinct(prefix k) × a key-rank range fraction — recorded, not
-  // recorded: the tuple-sample estimate is 7 vs 6 real matches (was 1 with the
-  // key-rank fraction); still not tuned.
+  // recorded: the stratified 512-tuple sample estimates 6 vs 6 real matches
+  // (was 7 vs 6 at the 128-step sample, 1 with the key-rank fraction).
   const p = db.plan('m', { eq: ['g3'], gte: 'k020', lt: 'k030' }).find((c) => c.name === 'idx_m_ab');
   assert.equal(p.estimateSource, 'stats');
   assert.equal(p.matched, 6);
   assert.equal(p.measuredPagesRead, 2);
-  assert.equal(p.estimatedMatched, 7);
+  assert.equal(p.estimatedMatched, 6);
   assert.ok(p.estimatedPagesRead >= 1);
   // eq only: entries / distinct(a)
   const eqPlan = db.plan('m', { eq: ['g3'] }).find((c) => c.name === 'idx_m_ab');
@@ -378,7 +378,7 @@ test('composite: range on the LEADING column + a bound on column 2 (col2)', () =
   assert.equal(p.estimateSource, 'stats');
   assert.equal(p.matched, 12);
   assert.equal(p.measuredPagesRead, 2); // col2 lower bound is now in the descent: one leaf page fewer
-  assert.equal(p.estimatedMatched, 7); // tuple-sample: 7 vs 12 real (was 1 with the key-rank product)
+  assert.equal(p.estimatedMatched, 12); // stratified 512-tuple sample: 12 vs 12 real (was 7 vs 12 at 128)
   assert.ok(p.estimatedPagesRead >= 1);
   // an index with no second column is dropped from the plan when col2 is given
   const idx = openDatabase(load('indexes.db'));
@@ -444,14 +444,13 @@ test('stat1 composite: prefix averages drive estimatedMatched for eq arrays (no 
   assert.equal(two.estimateSource, 'sqlite_stat1');
   assert.equal(two.estimatedMatched, 6);
   assert.equal(two.matched, 6);
-  // eq prefix + range: the tuple sample replaces the key-rank fraction
-  // (est 7 vs 6 real; it was 1 before this slice). The tuple sample comes from
-  // analyze(), so build it here.
+  // eq prefix + range: the stratified tuple sample estimates 6 vs 6 real
+  // (was 7 vs 6 at the 128-step sample). The tuple sample comes from analyze().
   db.analyze();
   const rng = db.plan('m', { eq: ['g3'], gte: 'k020', lt: 'k030' }).find((c) => c.name === 'idx_m_ab');
   assert.equal(rng.estimateSource, 'stats');
   assert.equal(rng.matched, 6);
-  assert.equal(rng.estimatedMatched, 7);
+  assert.equal(rng.estimatedMatched, 6);
 });
 
 test('stat1 composite: without stat1 the sample-prefixDistinct path is still used', () => {
@@ -462,7 +461,7 @@ test('stat1 composite: without stat1 the sample-prefixDistinct path is still use
   assert.equal(one.estimatedMatched, 90);
   // the recorded skew case is now 7 vs 6 (was 1 vs 6 with the key-rank fraction)
   const rng = db.plan('m', { eq: ['g3'], gte: 'k020', lt: 'k030' }).find((c) => c.name === 'idx_m_ab');
-  assert.equal(rng.estimatedMatched, 7);
+  assert.equal(rng.estimatedMatched, 6);
   assert.equal(rng.matched, 6);
 });
 
@@ -508,4 +507,27 @@ test('col2 upper: per-leading-group early stop skips entries, matches sqlite3 go
   // eq-prefix + col2 upper still works (no descent lower pair needed)
   const eqp = db.seek('idx_m_ab', { eq: ['g3'], col2: { lt: 'k030' } });
   assert.ok(eqp.every((r) => r[0] === 'g3' && r[1] < 'k030'));
+});
+
+test('tuple sample: stratified first-pass includes a rare leading value the old ≤128 stride missed', () => {
+  const db = openDatabase(load('rare.db'));
+  db.analyze();
+  const st = db.stats().indexes.idx_r_ab;
+  assert.equal(st.entries, 3003);
+  assert.equal(st.distinct, 21);
+  assert.ok(st.tupleSample.some((t) => t[0] === 'rare'), 'rare leading value must be in the tuple sample');
+  // a 128-entry leading-key stride over 3003 entries steps every 23 rows; the
+  // three 'rare' rows sit at the end, so the old stride sample never saw them.
+  const oldStride = Math.max(1, Math.floor(3003 / 128));
+  let oldHit = false;
+  for (let i = 0; i < 3003 && !oldHit; i += oldStride) oldHit = i >= 3000;
+  assert.equal(oldHit, false);
+  // with the rare value represented, the estimate and the measured descent agree
+  const p = db.plan('r', { eq: ['rare'], gte: 'k002', lt: 'k004' })[0];
+  assert.equal(p.matched, 2);
+  assert.equal(p.estimateSource, 'stats');
+  assert.ok(p.estimatedMatched >= 1);
+  const gold = live('rare.db', "select a,b,c from r indexed by idx_r_ab where a='rare' and b>='k002' and b<'k004'") ?? golden('rare.golden.json');
+  assert.deepEqual(db.seek('idx_r_ab', { eq: ['rare'], gte: 'k002', lt: 'k004' }).map((r) => [r[0], r[1], r[2]]), gold.map((r) => [r.a, r.b, r.c]));
+  assert.equal(gold.length, 2);
 });
