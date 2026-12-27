@@ -544,14 +544,41 @@ test('tuple histograms: per-column equi-depth buckets change an estimate vs the 
     // bounds are ordered
     for (let i = 1; i < h.length; i += 1) assert.ok(compareBinary(h[i - 1].lo, h[i].lo) <= 0);
   }
-  // g3, b in [k140, k150): the sample has 3 tuples (slice-24 estimate 6), the
-  // bucket overlap gives 9. Recorded, not tuned: 9 vs 6 real (worse than 6).
+  // g3, b in [k140, k150): half-span buckets gave 9; linear interpolation
+  // inside the bucket gives 6 vs 6 real (fixed). Recorded, not tuned.
   const p = db.plan('m', { eq: ['g3'], gte: 'k140', lt: 'k150' })[0];
   assert.equal(p.matched, 6);
-  assert.equal(p.estimatedMatched, 9);
+  assert.equal(p.estimatedMatched, 6);
   assert.equal(p.estimateSource, 'stats');
+  // ...but the first bucket got worse: [k000, k010) estimates 11 vs 6 real
+  // (was 8 with half-span). Recorded, not tuned.
+  const q0 = db.plan('m', { eq: ['g3'], gte: 'k000', lt: 'k010' })[0];
+  assert.equal(q0.matched, 6);
+  assert.equal(q0.estimatedMatched, 11);
   // a bucket-only range where the sample has zero tuples still gets an
   // estimate from the histogram instead of a 0/1
   const q = db.plan('m', { eq: ['g3'], gte: 'k146', lt: 'k147' })[0];
   assert.ok(q === undefined || q.estimatedMatched >= 1);
+});
+
+test('three-column: eq col0 + range col1 + col3 bound, histogram chain, sqlite3 golden', () => {
+  const db = openDatabase(load('comp3.db'));
+  db.analyze();
+  const st = db.stats().indexes.idx_t_abc;
+  assert.equal(st.tupleHistograms.length, 3); // one histogram per indexed column
+  const cons = { eq: ['g2'], gte: 'k010', lt: 'k030', col3: { gte: 'v05', lt: 'v20' } };
+  const got = db.seek('idx_t_abc', cons);
+  const gold = live('comp3.db', "select a,b,c from t indexed by idx_t_abc where a='g2' and b>='k010' and b<'k030' and c>='v05' and c<'v20'") ?? golden('comp3.golden.json');
+  assert.equal(got.length, 20);
+  assert.deepEqual(got.map((r) => [r[0], r[1], r[2]]), gold.map((r) => [r.a, r.b, r.c]));
+  const p = db.plan('t', cons)[0];
+  assert.equal(p.estimateSource, 'stats');
+  assert.equal(p.matched, 20);
+  assert.equal(p.estimatedMatched, 31); // recorded: 31 vs 20 real (sample group × two histogram fractions)
+  assert.equal(p.measuredPagesRead, 2);
+  // col3 with gt/lte and prefix forms
+  assert.ok(db.seek('idx_t_abc', { eq: ['g2'], gte: 'k010', lt: 'k030', col3: { gt: 'v05', lte: 'v20' } }).every((r) => r[2] > 'v05' && r[2] <= 'v20'));
+  assert.ok(db.seek('idx_t_abc', { eq: ['g2'], gte: 'k010', lt: 'k030', col3: { prefix: 'v1' } }).every((r) => r[2].startsWith('v1')));
+  // an index with fewer than 3 columns rejects col3
+  assert.throws(() => db.seek('idx_t_abc', { eq: ['g2'], col3: { gte: 'v05' } }).length && (() => { const db2 = openDatabase(load('comp.db')); db2.seek('idx_m_ab', { eq: ['g3'], col3: { gte: 'k020' } }); })(), /no third column|no such index/);
 });
