@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, SqliteFormatError, prefixUpperBound, walkIndex, comparatorFor, compareBinary, registerCollation, unregisterCollation, ByteBound } from '../src/sqlite.mjs';
+import { openDatabase, SqliteFormatError, prefixUpperBound, walkIndex, comparatorFor, compareBinary, registerCollation, unregisterCollation, prefixSafeCollations, ByteBound } from '../src/sqlite.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const load = (name) => new Uint8Array(fs.readFileSync(path.join(here, 'fixtures', name)));
@@ -213,9 +213,10 @@ test('collation: DESC NOCASE index reverses the key order and matches sqlite3', 
   assert.deepEqual(db.seek('idx_words_nocase_desc', { gte: 'banana' }).map((r) => r[0]), ['banana', 'Apple', 'apple']);
 });
 
-test('collation: prefix seek on a NOCASE index is refused; unknown collations fall back to BINARY', () => {
+test('collation: NOCASE is prefix-safe; unknown collations fall back to BINARY', () => {
   const db = openDatabase(load('collation.db'));
-  assert.throws(() => db.seek('idx_words_nocase', { prefix: 'ap' }), /NOCASE cannot use a byte prefix/);
+  assert.equal(comparatorFor('NOCASE').prefixSafe, true);
+  assert.deepEqual(db.seek('idx_words_nocase', { prefix: 'ap' }).map((r) => r[0]), ['Apple', 'apple']);
   assert.equal(comparatorFor('BINARY').compare('a', 'B'), 1); // 'a' (97) > 'B' (66)
   assert.equal(comparatorFor('NOCASE').compare('A', 'b'), -1);
   const unknown = comparatorFor('MY_COLLATION');
@@ -262,11 +263,11 @@ test('collation registry: registerCollation("RTRIM") makes an RTRIM index order 
     typeof b === 'string' ? b.replace(/ +$/, '') : b,
   );
   try {
-    assert.equal(comparatorFor('RTRIM').supported, false); // not built in
+    assert.equal(comparatorFor('RTRIM').supported, true); // built in since slice 12
     registerCollation('RTRIM', rtrim);
     const ix = db.indexes('r').find((x) => x.name === 'idx_r_w');
     assert.deepEqual(ix.collations, ['RTRIM']);
-    assert.equal(comparatorFor('RTRIM').supported, true);
+    assert.equal(comparatorFor('RTRIM').registered, true);
     const got = db.seek('idx_r_w', {});
     const gold = live('bytecut.db', 'select w,id from r indexed by idx_r_w') ?? golden('bytecut-rtrim.golden.json');
     assert.deepEqual(got, gold.map((r) => [r.w, r.id]));
@@ -276,7 +277,65 @@ test('collation registry: registerCollation("RTRIM") makes an RTRIM index order 
   } finally {
     unregisterCollation('RTRIM');
   }
-  assert.equal(comparatorFor('RTRIM').supported, false); // back to BINARY fallback
+  assert.equal(comparatorFor('RTRIM').supported, true); // back to the built-in
+  assert.equal(comparatorFor('RTRIM').registered, undefined);
   // unknown collation still falls back to BINARY without throwing
   assert.equal(comparatorFor('WEIRD').compare('a', 'B'), compareBinary('a', 'B'));
+});
+
+test('RTRIM is built in: index order, equality and prefix all match sqlite3', () => {
+  const db = openDatabase(load('bytecut.db'));
+  const ix = db.indexes('r').find((x) => x.name === 'idx_r_w');
+  assert.deepEqual(ix.collations, ['RTRIM']);
+  assert.equal(comparatorFor('RTRIM').supported, true); // built in, not registered
+  assert.equal(comparatorFor('RTRIM').prefixSafe, true);
+  assert.ok(prefixSafeCollations().includes('RTRIM'));
+  // full index order
+  const all = db.seek('idx_r_w', {});
+  const goldAll = live('bytecut.db', 'select w,id from r indexed by idx_r_w') ?? golden('bytecut-rtrim.golden.json');
+  assert.deepEqual(all, goldAll.map((r) => [r.w, r.id]));
+  // equality ignores trailing spaces: "row 001   " and "row 001" are one key
+  const eq = db.seek('idx_r_w', { eq: 'row 001' });
+  const goldEq = live('bytecut.db', "select w,id from r indexed by idx_r_w where w = 'row 001' collate rtrim") ?? golden('rtrim-eq.golden.json');
+  assert.deepEqual(eq, goldEq.map((r) => [r.w, r.id]));
+  assert.deepEqual(eq.map((r) => r[1]), [1, 301]);
+  // prefix uses a folded upper bound and stops early
+  const pre = db.seek('idx_r_w', { prefix: 'row 001' });
+  const goldPre = live('bytecut.db', "select w,id from r indexed by idx_r_w where w like 'row 001%' order by w collate rtrim") ?? golden('rtrim-prefix.golden.json');
+  assert.deepEqual(pre, goldPre.map((r) => [r.w, r.id]));
+  assert.equal(pre.pagesRead, 2);
+  assert.ok(pre.pagesRead < all.pagesRead, `prefix ${pre.pagesRead} vs all ${all.pagesRead}`);
+});
+
+test('NOCASE prefix now works via the folded bound', () => {
+  const db = openDatabase(load('collation.db'));
+  assert.equal(comparatorFor('NOCASE').prefixSafe, true);
+  const pre = db.seek('idx_words_nocase', { prefix: 'app' });
+  const gold = live('collation.db', "select w,id from words indexed by idx_words_nocase where w like 'app%' order by w collate nocase") ?? golden('nocase-prefix.golden.json');
+  assert.deepEqual(pre, gold.map((r) => [r.w, r.id]));
+  assert.deepEqual(pre.map((r) => r[0]), ['Apple', 'apple']);
+  assert.ok(pre.pagesRead < db.seek('idx_words_nocase', {}).pagesRead);
+  // prefix on a DESC index is still refused (needs an ASC leading column)
+  assert.throws(() => db.seek('idx_words_nocase_desc', { prefix: 'app' }), /ASC leading column/);
+});
+
+test('a registered collation is prefix-safe only when declared so', () => {
+  const db = openDatabase(load('bytecut.db'));
+  // register a collation that folds like RTRIM but does not declare prefixSafe
+  const foldRtrim = (v) => (typeof v === 'string' ? v.replace(/ +$/, '') : v);
+  const cmp = (a, b) => compareBinary(foldRtrim(a), foldRtrim(b));
+  try {
+    registerCollation('RTRIM', cmp); // overrides the built-in without prefixSafe
+    assert.equal(comparatorFor('RTRIM').prefixSafe, false);
+    assert.throws(() => db.seek('idx_r_w', { prefix: 'row 001' }), /byte-prefix-safe/);
+    // a registered collation with prefixSafe: true gets prefix back
+    registerCollation('RTRIM', cmp, { fold: foldRtrim, prefixSafe: true });
+    assert.deepEqual(db.seek('idx_r_w', { prefix: 'row 001' }).map((r) => r[1]), [1, 301]);
+  } finally {
+    unregisterCollation('RTRIM'); // back to the built-in
+  }
+  assert.equal(comparatorFor('RTRIM').prefixSafe, true);
+  // unknown collation: falls back to BINARY, prefix not safe
+  assert.equal(comparatorFor('WEIRD').prefixSafe, false);
+  assert.equal(comparatorFor('WEIRD').supported, false);
 });

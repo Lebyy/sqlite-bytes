@@ -308,14 +308,45 @@ export function compareNoCase(a, b) {
   return compareBinary(fold(a), fold(b));
 }
 
-/** User-registered collations: name (uppercase) -> compare(a, b) => -1|0|1. */
+/** RTRIM (ASCII 0x20): trailing spaces are ignored. */
+export function compareRtrim(a, b) {
+  const trim = (v) => (typeof v === 'string' ? v.replace(/ +$/, '') : v);
+  return compareBinary(trim(a), trim(b));
+}
+
+const foldNoCase = (v) => (typeof v === 'string' ? v.replace(/[A-Z]/g, (c) => c.toLowerCase()) : v);
+const foldRtrim = (v) => (typeof v === 'string' ? v.replace(/ +$/, '') : v);
+const foldIdentity = (v) => v;
+
+/**
+ * Collations this reader understands, with whether a TEXT prefix can be
+ * bounded in their order. BINARY, NOCASE and RTRIM are byte-prefix safe: the
+ * folded key keeps a prefix, so a bound on the folded prefix is valid.
+ */
+const BUILTIN_COLLATIONS = {
+  BINARY: { compare: compareBinary, fold: foldIdentity, prefixSafe: true },
+  NOCASE: { compare: compareNoCase, fold: foldNoCase, prefixSafe: true },
+  RTRIM: { compare: compareRtrim, fold: foldRtrim, prefixSafe: true },
+};
+
+/** User-registered collations: name (uppercase) -> { compare, fold, prefixSafe }. */
 const collationRegistry = new Map();
 
-/** Register a collation so db.seek()/db.indexes() can use it. */
-export function registerCollation(name, cmp) {
+/**
+ * Register a collation so db.seek()/db.indexes() can use it.
+ * `options.prefixSafe` (default false) declares that the comparator folds keys
+ * so that a TEXT prefix stays a prefix after folding — only then can `prefix`
+ * seek use a bound. `options.fold` (default identity) maps a value to its
+ * comparison key.
+ */
+export function registerCollation(name, cmp, options = {}) {
   if (typeof name !== 'string' || name.length === 0) throw new SqliteFormatError('collation name must be a non-empty string');
   if (typeof cmp !== 'function') throw new SqliteFormatError('collation comparator must be a function');
-  collationRegistry.set(name.toUpperCase(), cmp);
+  collationRegistry.set(name.toUpperCase(), {
+    compare: cmp,
+    fold: typeof options.fold === 'function' ? options.fold : foldIdentity,
+    prefixSafe: options.prefixSafe === true,
+  });
   return cmp;
 }
 
@@ -327,10 +358,31 @@ export function unregisterCollation(name) {
 /** Pick the comparator for a column's collation; unknown collations fall back to BINARY. */
 export function comparatorFor(collation) {
   const c = String(collation || 'BINARY').toUpperCase();
-  if (collationRegistry.has(c)) return { compare: collationRegistry.get(c), supported: true, name: c, registered: true };
-  if (c === 'NOCASE') return { compare: compareNoCase, supported: true, name: 'NOCASE' };
-  if (c === 'BINARY') return { compare: compareBinary, supported: true, name: 'BINARY' };
-  return { compare: compareBinary, supported: false, name: c };
+  if (collationRegistry.has(c)) {
+    const r = collationRegistry.get(c);
+    return { compare: r.compare, fold: r.fold, prefixSafe: r.prefixSafe, supported: true, name: c, registered: true };
+  }
+  if (BUILTIN_COLLATIONS[c]) {
+    const b = BUILTIN_COLLATIONS[c];
+    return { compare: b.compare, fold: b.fold, prefixSafe: b.prefixSafe, supported: true, name: c };
+  }
+  return { compare: compareBinary, fold: foldIdentity, prefixSafe: false, supported: false, name: c };
+}
+
+/** Names of collations that can use a prefix bound (built in + registered). */
+export function prefixSafeCollations() {
+  const names = Object.keys(BUILTIN_COLLATIONS).filter((n) => BUILTIN_COLLATIONS[n].prefixSafe);
+  for (const [n, r] of collationRegistry) if (r.prefixSafe) names.push(n);
+  return names;
+}
+
+/** Does `entryValue` start with `prefix` under the collation? */
+function prefixMatches(entryValue, prefix, collation) {
+  if (typeof entryValue !== 'string') return false;
+  const info = comparatorFor(collation);
+  const foldedEntry = info.fold(entryValue);
+  if (typeof foldedEntry !== 'string') return false;
+  return foldedEntry.startsWith(info.fold(prefix));
 }
 
 /** Compare an index entry against a key (scalar or array) using the index's orders. */
@@ -366,7 +418,7 @@ function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperE
         if (c > 0 || (c === 0 && upperExclusive)) { stop = true; return; }
       }
       if (prefix !== undefined && prefix !== null) {
-        if (!(typeof entry[0] === 'string' && entry[0].startsWith(prefix))) {
+        if (!prefixMatches(entry[0], prefix, collations && collations[0])) {
           if (compareEntry(entry, prefix, orders, collations) > 0) { stop = true; return; }
           continue;
         }
@@ -398,7 +450,7 @@ function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperE
           if (c > 0 || (c === 0 && upperExclusive)) { stop = true; return; }
         }
         if (prefix !== undefined && prefix !== null) {
-          if (!(typeof key[0] === 'string' && key[0].startsWith(prefix))) {
+          if (!prefixMatches(key[0], prefix, collations && collations[0])) {
             if (compareEntry(key, prefix, orders, collations) > 0) { stop = true; return; }
             continue;
           }
@@ -546,7 +598,10 @@ export function openDatabase(bytes) {
       if (prefix !== undefined && prefix !== null) {
         if (typeof prefix !== 'string') throw new SqliteFormatError('prefix must be a string');
         if (orders[0] === -1) throw new SqliteFormatError('prefix seek needs an ASC leading column');
-        if (String(collations[0]).toUpperCase() === 'NOCASE') throw new SqliteFormatError('prefix seek needs a BINARY leading column (NOCASE cannot use a byte prefix)');
+        const info = comparatorFor(collations[0]);
+        if (!info.prefixSafe) {
+          throw new SqliteFormatError(`prefix seek needs a byte-prefix-safe collation on the leading column (${info.name} is not; prefix-safe: ${prefixSafeCollations().join(', ')})`);
+        }
       }
       // The descent starts at the strongest lower bound; equality is a lower
       // bound plus a filter, so the scan can stop at the upper bound.
@@ -554,10 +609,10 @@ export function openDatabase(bytes) {
       if (gte !== undefined && gte !== null) lower = gte;
       else if (gt !== undefined && gt !== null) lower = gt;
       else if (eq !== undefined && eq !== null) lower = eq;
-      else if (prefix !== undefined && prefix !== null) lower = prefix;
+      else if (prefix !== undefined && prefix !== null) lower = comparatorFor(collations[0]).fold(prefix);
       if (lt !== undefined && lt !== null) upper = lt;
       else if (lte !== undefined && lte !== null) upper = lte;
-      else if (prefix !== undefined && prefix !== null) upper = prefixUpperBound(prefix); // stop at the end of the prefix range
+      else if (prefix !== undefined && prefix !== null) upper = prefixUpperBound(comparatorFor(collations[0]).fold(prefix)); // stop at the end of the prefix range (folded key)
 
       const inclusiveUpper = lte !== undefined && lte !== null;
       const scan = scanIndex(bytes, header, ix.rootPage, lower, upper, prefix ?? null, orders, !inclusiveUpper, collations);
