@@ -686,6 +686,22 @@ function estimateMatched(stats, constraints, ix) {
   return Math.max(1, Math.round(stats.entries * fraction));
 }
 
+/** Fraction of the key space covered by the leading-column bounds (0..1). */
+function leadingFraction(c) {
+  const lo = c.gte ?? c.gt; const hi = c.lt ?? c.lte;
+  if (lo === undefined && hi === undefined) return c.prefix ? 0.1 : 1;
+  if (lo !== undefined && hi !== undefined) return Math.max(0.01, Math.min(1, Math.abs(keyRank(hi) - keyRank(lo))));
+  return 0.25;
+}
+
+/** Fraction of the second-column key space covered by a col2 bound object. */
+function col2Fraction(c2, order) {
+  const lo = c2.gte ?? c.gt; const hi = c2.lt ?? c.lte;
+  if (lo !== undefined && hi !== undefined) return Math.max(0.01, Math.min(1, Math.abs(keyRank(hi) - keyRank(lo))));
+  if (lo !== undefined || hi !== undefined) return 0.25;
+  return c2.prefix ? 0.1 : 1;
+}
+
 /** Open a database file buffer: { header, tables }. */
 export function openDatabase(bytes) {
   const header = readHeader(bytes);
@@ -786,7 +802,7 @@ export function openDatabase(bytes) {
      *   prefix string prefix of the leading TEXT column
      * Bounds honour the index's declared ASC/DESC order.
      */
-    seek(indexName, { eq, gte, gt, lt, lte, prefix } = {}) {
+    seek(indexName, { eq, gte, gt, lt, lte, prefix, col2 } = {}) {
       const ix = indexEntries.find((x) => x.name === indexName);
       if (!ix) throw new SqliteFormatError(`no such index: ${indexName}`);
       if (!ix.rootPage) throw new SqliteFormatError(`index ${indexName} has no root page`);
@@ -832,6 +848,26 @@ export function openDatabase(bytes) {
         entries = entries.filter((e) => compareEntry(e, bound, orders, collations) > 0);
       }
       if (eqArr) entries = entries.filter((e) => compareEntry(e, eqArr, orders, collations) === 0);
+      // a bound on the second column when the leading column is a range (or eq):
+      // col2 = { gte, gt, lt, lte, prefix } applies to entry[1]
+      if (col2 !== undefined && col2 !== null) {
+        if (ix.columns.length < 2) throw new SqliteFormatError(`index ${indexName} has no second column for col2 bounds`);
+        const c2Orders = [orders[1] ?? 1];
+        const c2Coll = [collations[1] ?? 'BINARY'];
+        const c2Lower = col2.gte ?? col2.gt ?? null;
+        const c2Upper = col2.lt ?? col2.lte ?? null;
+        entries = entries.filter((e) => {
+          const v = e[1];
+          if (c2Lower !== null && compareEntry([v], c2Lower, c2Orders, c2Coll) < 0) return false;
+          if (c2Lower !== null && col2.gt !== undefined && compareEntry([v], c2Lower, c2Orders, c2Coll) === 0) return false;
+          if (c2Upper !== null && col2.lte !== undefined && compareEntry([v], c2Upper, c2Orders, c2Coll) > 0) return false;
+          if (c2Upper !== null && col2.lt !== undefined && compareEntry([v], c2Upper, c2Orders, c2Coll) >= 0) return false;
+          if (col2.prefix !== undefined && col2.prefix !== null) {
+            if (!prefixMatches(v, col2.prefix, c2Coll[0])) return false;
+          }
+          return true;
+        });
+      }
       Object.defineProperty(entries, 'pagesRead', { value: scan.pagesRead, enumerable: false });
       return entries;
     },
@@ -912,7 +948,9 @@ export function openDatabase(bytes) {
           if (!comparatorFor(ix.collations && ix.collations[0]).prefixSafe) continue;
         }
         if (constraints.eq === undefined && constraints.gte === undefined && constraints.gt === undefined
-            && constraints.lt === undefined && constraints.lte === undefined && (constraints.prefix === undefined || constraints.prefix === null)) continue;
+            && constraints.lt === undefined && constraints.lte === undefined && (constraints.prefix === undefined || constraints.prefix === null)
+            && constraints.col2 === undefined) continue;
+        if (constraints.col2 !== undefined && ix.columns.length < 2) continue;
         try {
           const got = this.seek(ix.name, constraints);
           if (got.length === 0) continue; // this index cannot serve the bounds
@@ -932,6 +970,13 @@ export function openDatabase(bytes) {
           let estMatched; let source;
           if (hasEqOnly && eqIsArray && hist && hist.prefixDistinct && hist.prefixDistinct[eqCols - 1] > 0) {
             estMatched = Math.max(1, Math.round(stats.entries / hist.prefixDistinct[eqCols - 1]));
+            source = 'stats';
+          } else if (!hasEqOnly && !eqIsArray && constraints.col2) {
+            // leading-column range × second-column bound: multiply the two
+            // fractions from the key-rank guess (recorded, not tuned)
+            const lead = leadingFraction(constraints);
+            const second = col2Fraction(constraints.col2, ix.orders[1] ?? 1);
+            estMatched = Math.max(1, Math.round(stats.entries * lead * second));
             source = 'stats';
           } else if (!hasEqOnly && eqIsArray && hist && hist.prefixDistinct && hist.prefixDistinct[eqCols - 1] > 0) {
             // eq on the leading k columns plus a range/prefix on the next:

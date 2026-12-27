@@ -363,6 +363,48 @@ test('composite: eq on the leading column + range on the next (seek and plan)', 
   assert.equal(eqPlan.matched, 90);
 });
 
+test('composite: range on the LEADING column + a bound on column 2 (col2)', () => {
+  const db = openDatabase(load('comp.db'));
+  db.analyze();
+  const got = db.seek('idx_m_ab', { gte: 'g3', lt: 'g5', col2: { gte: 'k020', lt: 'k030' } });
+  const gold = live('comp.db', "select a,b,c from m indexed by idx_m_ab where a>='g3' and a<'g5' and b>='k020' and b<'k030'") ?? golden('comp2-range.golden.json');
+  assert.equal(got.length, 12);
+  assert.deepEqual(got.map((r) => [r[0], r[1], r[2]]), gold.map((r) => [r.a, r.b, r.c]));
+  // col2 forms: gt/lte/prefix
+  assert.deepEqual(db.seek('idx_m_ab', { gte: 'g3', lt: 'g4', col2: { prefix: 'k02', lte: 'k022' } }).map((r) => r[1]).every((b) => b.startsWith('k02') && b <= 'k022'), true);
+  assert.throws(() => db.seek('idx_items_name', { gte: 'a', col2: { gte: 1 } }), /no second column|no such index/);
+  // plan: stats estimate = entries × leadingFraction × col2Fraction — recorded overestimate
+  const p = db.plan('m', { gte: 'g3', lt: 'g5', col2: { gte: 'k020', lt: 'k030' } }).find((c) => c.name === 'idx_m_ab');
+  assert.equal(p.estimateSource, 'stats');
+  assert.equal(p.matched, 12);
+  assert.equal(p.measuredPagesRead, 3);
+  assert.equal(p.estimatedMatched, 1); // coarse: 900 * fraction(g3..g5) * fraction(k020..k030)
+  assert.ok(p.estimatedPagesRead >= 1);
+  // an index with no second column is dropped from the plan when col2 is given
+  const idx = openDatabase(load('indexes.db'));
+  idx.analyze();
+  assert.equal(idx.plan('items', { gte: 'a', lt: 'c', col2: { gte: 'x' } }).some((c) => c.name === 'idx_items_name'), false);
+});
+
+test('composite: sqlite3 EQP for leading range + col2 agrees on index choice', () => {
+  const db = openDatabase(load('comp.db'));
+  db.analyze();
+  const eqp = (sql) => {
+    try {
+      const out = execFileSync('sqlite3', [path.join(here, 'fixtures/comp.db'), `explain query plan ${sql}`], { encoding: 'utf8' });
+      const m = /USING (?:COVERING )?INDEX (\S+)/.exec(out);
+      return m ? m[1] : null;
+    } catch { return undefined; }
+  };
+  const sql = "select * from m where a>='g3' and a<'g5' and b>='k020' and b<'k030'";
+  const chosen = db.plan('m', { gte: 'g3', lt: 'g5', col2: { gte: 'k020', lt: 'k030' } })[0]?.name ?? null;
+  const sqlite = eqp(sql);
+  if (sqlite !== undefined) assert.equal(chosen, sqlite);
+  // disagreement note: sqlite3 only uses the leading range (a>? AND a<?), it
+  // does not apply the b bounds in the index search; we filter b ourselves.
+  assert.equal(chosen, 'idx_m_ab');
+});
+
 test('composite: sqlite3 EQP agreement on the composite fixture; disagreements recorded', () => {
   const db = openDatabase(load('comp.db'));
   db.analyze();
