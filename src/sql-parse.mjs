@@ -255,3 +255,70 @@ function parseColumnDef(part) {
   }
   return def;
 }
+
+/**
+ * Parse a CREATE INDEX statement: name, table, indexed column expressions,
+ * uniqueness, and an optional partial-index WHERE clause (kept as text).
+ */
+export function parseCreateIndex(sql) {
+  if (typeof sql !== 'string') throw new SqlParseError('no index SQL text');
+  const tokens = tokenize(sql);
+  let i = 0;
+  if (!isWord(tokens[i], 'CREATE')) throw new SqlParseError('not a CREATE statement');
+  i += 1;
+  let unique = false;
+  if (isWord(tokens[i], 'UNIQUE')) { unique = true; i += 1; }
+  if (!isWord(tokens[i], 'INDEX')) throw new SqlParseError('not a CREATE INDEX statement');
+  i += 1;
+  if (isWord(tokens[i], 'IF')) {
+    if (!isWord(tokens[i + 1], 'NOT') || !isWord(tokens[i + 2], 'EXISTS')) throw new SqlParseError('bad IF NOT EXISTS');
+    i += 3;
+  }
+  const { name, next } = readName(tokens, i);
+  i = next;
+  if (!isWord(tokens[i], 'ON')) throw new SqlParseError('CREATE INDEX without ON');
+  i += 1;
+  const tbl = readName(tokens, i);
+  i = tbl.next;
+  if (!isPunct(tokens[i], '(')) throw new SqlParseError('CREATE INDEX without a column list');
+  const close = skipParens(tokens, i) - 1;
+  const columns = [];
+  for (const part of splitTopLevel(tokens.slice(i + 1, close))) {
+    if (part.length === 0) throw new SqlParseError('empty index column');
+    if (isName(part[0]) && (part.length === 1 || isWord(part[1], 'COLLATE') || isWord(part[1], 'ASC') || isWord(part[1], 'DESC'))) {
+      columns.push(part[0].value);
+    } else {
+      // expression index: keep the prefix text as a readable placeholder
+      columns.push(part.map((t) => t.value).join(''));
+    }
+  }
+  let where = null;
+  const w = tokens.slice(close + 1).findIndex((t) => isWord(t, 'WHERE'));
+  if (w !== -1) {
+    const rest = tokens.slice(close + 1 + w + 1);
+    where = rest.map((t) => (t.type === 'string' ? `'${t.value}'` : t.value)).join(' ');
+  }
+  return { name, table: tbl.name, columns, unique, where };
+}
+
+/** Column lists for table-level / column-level UNIQUE constraints, for auto-indexes. */
+export function uniqueConstraints(shape) {
+  const out = [];
+  if (!shape || !Array.isArray(shape.columnDefs)) return out;
+  for (const c of shape.columnDefs) if (c.unique) out.push([c.name]);
+  for (const tc of shape.tableConstraints) {
+    let p = 0;
+    if (isWord(tc[p], 'CONSTRAINT')) p += 2;
+    if (isWord(tc[p], 'UNIQUE')) {
+      if (!isPunct(tc[p + 1], '(')) throw new SqlParseError('UNIQUE without a column list');
+      const end = skipParens(tc, p + 1);
+      const cols = [];
+      for (const item of splitTopLevel(tc.slice(p + 2, end - 1))) {
+        if (!isName(item[0])) throw new SqlParseError('bad UNIQUE column');
+        cols.push(item[0].value);
+      }
+      out.push(cols);
+    }
+  }
+  return out;
+}

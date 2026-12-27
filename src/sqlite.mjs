@@ -4,7 +4,7 @@
 // Scope: UTF-8 databases, table B-trees (leaf 0x0D, interior 0x05),
 // record decoding, overflow-page chains. See README limits.
 
-import { parseCreateTable, SqlParseError } from './sql-parse.mjs';
+import { parseCreateTable, parseCreateIndex, uniqueConstraints, SqlParseError } from './sql-parse.mjs';
 
 const MAGIC = 'SQLite format 3\u0000';
 
@@ -252,7 +252,7 @@ export function readSchema(bytes, header = readHeader(bytes)) {
   const entries = rows.map(({ values }) => ({
     type: values[0], name: values[1], tableName: values[2], rootPage: values[3], sql: values[4],
   }));
-  return entries.filter((e) => e.type === 'table' && typeof e.name === 'string');
+  return entries.filter((e) => (e.type === 'table' || e.type === 'index') && typeof e.name === 'string');
 }
 
 /** Parse a table's CREATE TABLE SQL into { columns, rowidAlias, withoutRowid, ... }. */
@@ -275,7 +275,8 @@ export function tableShape(table) {
 export function openDatabase(bytes) {
   const header = readHeader(bytes);
   if (header.encoding !== 'utf-8') throw new SqliteFormatError(`unsupported text encoding ${header.encoding}`);
-  const tables = readSchema(bytes, header).map((t) => {
+  const entries = readSchema(bytes, header);
+  const tables = entries.filter((e) => e.type === 'table').map((t) => {
     let shape;
     try {
       shape = tableShape(t);
@@ -283,8 +284,36 @@ export function openDatabase(bytes) {
       if (e instanceof SqlParseError) throw new SqlParseError(`cannot parse SQL for table ${t.name}: ${e.message}`);
       throw e;
     }
-    return { ...t, columns: shape.columns, rowidAlias: shape.rowidAlias, withoutRowid: shape.withoutRowid, virtual: shape.virtual, tablePk: shape.tablePk };
+    return { ...t, columns: shape.columns, rowidAlias: shape.rowidAlias, withoutRowid: shape.withoutRowid, virtual: shape.virtual, tablePk: shape.tablePk, shape };
   });
+
+  // Secondary indexes: explicit ones carry SQL; automatic ones (UNIQUE
+  // constraints, PKs of WITHOUT ROWID tables) have NULL SQL and are matched to
+  // the table's constraint order — the same order SQLite names them
+  // sqlite_autoindex_<table>_<n>.
+  const autoIndexes = tables.map((t) => ({ table: t, cols: t.shape ? uniqueConstraints(t.shape) : [] }));
+  const indexEntries = entries.filter((e) => e.type === 'index').map((e) => {
+    const table = tables.find((t) => t.name === e.tableName) || null;
+    let columns = null; let unique = false; let where = null; let auto = false; let parseError = null;
+    if (e.sql === null || e.sql === undefined) {
+      auto = true;
+      // derive the ordinal from the auto-index name: sqlite_autoindex_<table>_<n>
+      const m = /^sqlite_autoindex_(.*)_(\d+)$/.exec(e.name);
+      const n = m ? Number(m[2]) : 1;
+      const rec = autoIndexes.find((a) => a.table.name === e.tableName);
+      if (rec && rec.cols[n - 1]) columns = rec.cols[n - 1].slice();
+      unique = true;
+    } else {
+      try {
+        const parsed = parseCreateIndex(e.sql);
+        columns = parsed.columns; unique = parsed.unique; where = parsed.where;
+      } catch (err) {
+        parseError = err.message;
+      }
+    }
+    return { ...e, table: e.tableName, columns, unique, where, auto, parseError, rootPage: e.rootPage };
+  });
+  const indexesFor = (tableName) => indexEntries.filter((x) => x.table === tableName);
   const find = (tableName) => {
     const t = tables.find((x) => x.name === tableName);
     if (!t) throw new SqliteFormatError(`no such table: ${tableName}`);
@@ -322,6 +351,26 @@ export function openDatabase(bytes) {
         for (let i = 0; i < t.columns.length; i += 1) o[t.columns[i]] = v[i] === undefined ? null : v[i];
         return o;
       });
+    },
+    /**
+     * Secondary indexes of `table` (or all): name, table, root page, columns,
+     * unique, partial WHERE text, and `auto` for SQLite's automatic indexes.
+     */
+    indexes(tableName) {
+      if (tableName === undefined) return indexEntries.map(({ name, table, rootPage, columns, unique, where, auto }) => ({ name, table, rootPage, columns, unique, where, auto }));
+      find(tableName);
+      return indexesFor(tableName).map(({ name, table, rootPage, columns, unique, where, auto }) => ({ name, table, rootPage, columns, unique, where, auto }));
+    },
+    /**
+     * Raw index entries of `indexName` in key order. Each is an array of
+     * values: the indexed columns, then the row's rowid (rowid tables) or the
+     * remaining PK columns (WITHOUT ROWID tables).
+     */
+    indexEntries(indexName) {
+      const ix = indexEntries.find((x) => x.name === indexName);
+      if (!ix) throw new SqliteFormatError(`no such index: ${indexName}`);
+      if (!ix.rootPage) throw new SqliteFormatError(`index ${indexName} has no root page`);
+      return walkIndex(bytes, header, ix.rootPage);
     },
     /** Rowids of `table` in order (throws for WITHOUT ROWID tables). */
     rowids(tableName) {
