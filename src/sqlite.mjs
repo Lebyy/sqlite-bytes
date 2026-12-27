@@ -861,7 +861,14 @@ export function openDatabase(bytes) {
         try {
           const st = indexStats(bytes, header, ix.rootPage);
           const hist = analyzeIndex(bytes, header, ix);
-          out.indexes[ix.name] = { table: ix.table, entries: hist.entries, distinct: hist.distinct, avgPerKey: hist.avgPerKey, height: st.height, entriesPerLeaf: st.entriesPerLeaf, buckets: hist.buckets, sample: hist.sample, unique: hist.unique };
+          const entriesKeys = walkIndex(bytes, header, ix.rootPage).map((e) => e.slice(0, ix.columns.length));
+          // per-prefix distinct counts: how many distinct tuples of the first k columns
+          const prefixDistinct = [];
+          for (let k = 1; k <= ix.columns.length; k += 1) {
+            const set = new Set(entriesKeys.map((r) => r.slice(0, k).join('\u0000')));
+            prefixDistinct.push(set.size);
+          }
+          out.indexes[ix.name] = { table: ix.table, entries: hist.entries, distinct: hist.distinct, avgPerKey: hist.avgPerKey, height: st.height, entriesPerLeaf: st.entriesPerLeaf, buckets: hist.buckets, sample: hist.sample, unique: hist.unique, columns: ix.columns.slice(), prefixDistinct };
         } catch { /* unreadable index */ }
       }
       statsCache = out;
@@ -904,8 +911,14 @@ export function openDatabase(bytes) {
           const hasEqOnly = constraints.eq !== undefined && constraints.eq !== null
             && constraints.gte === undefined && constraints.gt === undefined && constraints.lt === undefined && constraints.lte === undefined
             && (constraints.prefix === undefined || constraints.prefix === null);
+          // multi-column equality: the leading k columns are fixed, so the
+          // estimate is entries / distinct(prefix k) from analyze() stats.
+          const eqCols = Array.isArray(constraints.eq) ? constraints.eq.length : 1;
           let estMatched; let source;
-          if (stat1 && hasEqOnly && !ix.unique) {
+          if (hasEqOnly && eqCols > 1 && hist && hist.prefixDistinct && hist.prefixDistinct[eqCols - 1] > 0) {
+            estMatched = Math.max(1, Math.round(stats.entries / hist.prefixDistinct[eqCols - 1]));
+            source = 'stats';
+          } else if (stat1 && hasEqOnly && !ix.unique && eqCols === 1) {
             estMatched = Math.max(1, Math.round(stat1.avgPerKey));
             source = 'sqlite_stat1';
           } else if (fromStats !== null) {

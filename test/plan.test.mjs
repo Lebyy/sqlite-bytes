@@ -296,3 +296,33 @@ test('plan(): sqlite_stat1 agreement with sqlite3 EQP on the stat1 fixture', () 
   assert.equal(kind.estimatedMatched, 667); // stat1 avg
   assert.equal(kind.matched, 400); // real rows for kind='a'
 });
+
+test('stat4: this sqlite3 build has no ENABLE_STAT4, so the fallback (multi-column bounds) ships', () => {
+  const opts = fs.readFileSync(path.join(here, 'fixtures/stat4-compile-options.txt'), 'utf8');
+  assert.ok(!/ENABLE_STAT4/.test(opts), 'if this build has STAT4, replace this fallback with a stat4 reader');
+  // evidence committed with the fixture; recorded in the README limits
+  assert.ok(opts.split('\n').length > 50);
+});
+
+test('analyze(): per-prefix distinct counts for a composite index', () => {
+  const db = openDatabase(load('indexes.db'));
+  const st = db.analyze();
+  const multi = st.indexes.idx_multi_xy;
+  assert.deepEqual(multi.columns, ['x', 'y']);
+  assert.deepEqual(multi.prefixDistinct, [2, 3]); // x: m,p; (x,y): m/n, p/r, p/q
+});
+
+test('plan(): multi-column equality uses the prefix distinct count for estimatedMatched', () => {
+  const db = openDatabase(load('indexes.db'));
+  db.analyze();
+  const one = db.plan('multi', { eq: ['p'] }).find((c) => c.name === 'idx_multi_xy');
+  assert.equal(one.estimateSource, 'stats');
+  assert.equal(one.estimatedMatched, 2); // 3 entries / 2 distinct x
+  assert.equal(one.matched, 2);
+  const two = db.plan('multi', { eq: ['p', 'q'] }).find((c) => c.name === 'idx_multi_xy');
+  assert.equal(two.estimatedMatched, 1); // 3 / 3 distinct (x,y)
+  assert.equal(two.matched, 1);
+  assert.deepEqual(db.seek('idx_multi_xy', { eq: ['p', 'q'] }), [['p', 'q', 1]]);
+  // measured descent still the cross-check
+  assert.ok(two.measuredPagesRead >= 1);
+});
