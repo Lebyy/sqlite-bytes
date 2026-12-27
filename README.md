@@ -26,6 +26,21 @@ Dated evidence (GitHub, read 2026-12-27):
 - [sql-js/sql.js#574](https://github.com/sql-js/sql.js/issues/574) (2024-04-22): "Out of memory if reloading the page excessively".
 - [sql-js/sql.js#377](https://github.com/sql-js/sql.js/issues/377) (2025-01-30): "[feedback wanted] Removing the webworker code from sql.js".
 
+## 🖥️ Demo
+
+Open **`demo/index.html`** in a browser (no build, no bundler, no CDN) — drop a `.db`
+file or click **Try the sample**. It lists tables, column names and the first 50 rows;
+it is a table/row browser, not a SQL console.
+
+```sh
+open demo/index.html        # macOS
+python3 -m http.server -d . # or serve the repo root
+```
+
+The page imports `../src/sqlite.mjs` directly. A page opened from `file://` cannot
+import ES modules in most browsers, so use a local server if the module import is
+blocked; the sample button also fetches `demo/sample.db`.
+
 ## 🚀 Quick start
 
 ```js
@@ -91,6 +106,7 @@ the real `sqlite3` 3.54.0 CLI and the tests compare the reader's output against
 - record decoding: all integer widths, NULL, 0/1 serial types
 - `test/columns.test.mjs` — the CREATE TABLE parser: quoted identifiers (`"x"`, `[x]`, backticks, doubled quotes), a comma inside `CHECK(...)`, `DEFAULT 'a,b'` and `DEFAULT (1+2)`, `COLLATE`, `REFERENCES ... ON DELETE SET NULL`, `GENERATED ALWAYS AS (...) STORED`, `WITHOUT ROWID`, table-level `PRIMARY KEY`, `INTEGER PRIMARY KEY DESC` (not an alias), and `SqlParseError` on unparseable SQL
 - `records()` vs `sqlite3 -json`: key names and values match on `shapes.db` (quoted names, comma in CHECK, rowid alias filled from the rowid)
+- `demo/index.html` + `demo/sample.db` — the browser demo and its 12 KB sample (real sqlite3 3.54.0; `books` rowid table + `reading list` WITHOUT ROWID table).
 - `test/withoutrowid.test.mjs` — WITHOUT ROWID index B-trees: single TEXT PK (404 rows), composite `PRIMARY KEY(a, b)` reordering, interior `0x02` pages in key order, a 6000-char value crossing overflow pages under the index local-payload rule, `rowids()` throwing, and the rowid-table path unchanged
 
 ## 🧱 Scope and limits
@@ -116,7 +132,6 @@ rowid alias for `INTEGER PRIMARY KEY`.
 
 ## 🗺️ Next
 
-- a browser demo that drops a `.db` file onto the page;
 - index B-trees as a public API (secondary indexes, not just WITHOUT ROWID);
 
 ## 📄 License

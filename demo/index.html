@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sqlite-bytes — read a SQLite file in the browser</title>
+<style>
+  :root { --bg:#0b1220; --panel:#13233d; --ink:#dff1ff; --dim:#8fa8c8; --accent:#22d3a6; --accent2:#7ee0ff; --bad:#ff8a8a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  main { max-width: 1000px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: 30px; margin: 0 0 4px; color: var(--accent2); }
+  p.sub { margin: 0 0 22px; color: var(--dim); }
+  .card { background: var(--panel); border: 1px solid #22385c; border-radius: 12px; padding: 16px 18px; margin: 0 0 16px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  input[type=file] { color: var(--ink); background: #0d1a2e; border: 1px dashed #2f4a72; border-radius: 8px; padding: 10px; flex: 1 1 320px; }
+  button { background: var(--accent); color: #04231c; border: 0; border-radius: 8px; padding: 10px 16px; font: inherit; font-weight: 700; cursor: pointer; }
+  button:hover { filter: brightness(1.08); }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
+  button.ghost { background: transparent; color: var(--accent2); border: 1px solid #2f4a72; }
+  .hint { color: var(--dim); font-size: 13px; margin-top: 8px; }
+  .error { display: none; border-left: 4px solid var(--bad); background: #2a1620; color: #ffd7d7; padding: 10px 14px; border-radius: 8px; margin: 0 0 14px; white-space: pre-wrap; }
+  .error.show { display: block; }
+  .stats { color: var(--dim); font-size: 13px; margin: 0 0 12px; }
+  .layout { display: grid; grid-template-columns: 260px 1fr; gap: 16px; }
+  @media (max-width: 760px) { .layout { grid-template-columns: 1fr; } }
+  .tables { list-style: none; margin: 0; padding: 0; }
+  .tables li { margin: 0 0 6px; }
+  .tables button { width: 100%; text-align: left; background: #0d1a2e; color: var(--ink); border: 1px solid #22385c; font-weight: 500; padding: 9px 10px; }
+  .tables button[aria-current="true"] { border-color: var(--accent); color: var(--accent); }
+  .tables small { display: block; color: var(--dim); font-weight: 400; }
+  .scroll { overflow: auto; max-height: 60vh; border: 1px solid #22385c; border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #1d3050; white-space: nowrap; }
+  th { position: sticky; top: 0; background: #10203a; color: var(--accent2); }
+  td.null { color: #6b7f9c; font-style: italic; }
+  td.blob { color: var(--dim); }
+  .limits { color: var(--dim); font-size: 13px; }
+  .limits strong { color: var(--ink); }
+  code { color: var(--accent2); }
+  .empty { color: var(--dim); padding: 18px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>sqlite-bytes</h1>
+  <p class="sub">Read a SQLite database file in the browser — no WebAssembly, no native addon, no build step.</p>
+
+  <div id="error" class="error" role="alert" aria-live="assertive"></div>
+
+  <section class="card" aria-labelledby="pick-label">
+    <div class="row">
+      <label id="pick-label" for="file" style="position:absolute;left:-9999px">Choose a SQLite database file</label>
+      <input id="file" type="file" accept=".db,.sqlite,.sqlite3" aria-describedby="pick-hint">
+      <button id="sample" class="ghost" type="button">Try the sample</button>
+    </div>
+    <p id="pick-hint" class="hint">A <code>.db</code>, <code>.sqlite</code> or <code>.sqlite3</code> file. It stays in this tab — nothing is uploaded.</p>
+  </section>
+
+  <div id="stats" class="stats" aria-live="polite"></div>
+
+  <div class="layout">
+    <section class="card" aria-labelledby="tables-heading">
+      <h2 id="tables-heading" style="font-size:14px;margin:0 0 10px;color:var(--accent2)">Tables</h2>
+      <ul id="tables" class="tables"></ul>
+      <p id="tables-empty" class="empty">No file yet.</p>
+    </section>
+
+    <section class="card" aria-labelledby="rows-heading">
+      <h2 id="rows-heading" style="font-size:14px;margin:0 0 10px;color:var(--accent2)">Rows</h2>
+      <div id="rows"><p class="empty">Pick a table to see its first rows.</p></div>
+    </section>
+  </div>
+
+  <section class="card limits" aria-labelledby="limits-heading">
+    <h2 id="limits-heading" style="font-size:14px;margin:0 0 8px;color:var(--accent2)">What this can and cannot do</h2>
+    <p><strong>Reads:</strong> table B-trees, <code>WITHOUT ROWID</code> tables (index B-trees), column names from <code>CREATE TABLE</code>, all record types, overflow pages.</p>
+    <p><strong>Does not do:</strong> no SQL / filtering — it is a table and row browser, not a query engine; no writes; no UTF-16 databases; no secondary indexes; a <code>WITHOUT ROWID</code> table with no PRIMARY KEY cannot be read; virtual tables show no columns.</p>
+  </section>
+</main>
+
+<script type="module">
+import { openDatabase } from '../src/sqlite.mjs';
+
+const MAX_ROWS = 50;
+const $ = (id) => document.getElementById(id);
+const errorBox = $('error');
+const stats = $('stats');
+const tablesEl = $('tables');
+const tablesEmpty = $('tables-empty');
+const rowsEl = $('rows');
+
+const showError = (msg) => { errorBox.textContent = msg; errorBox.classList.add('show'); };
+const clearError = () => { errorBox.textContent = ''; errorBox.classList.remove('show'); };
+
+let db = null;
+let current = null;
+
+const cell = (v) => {
+  const td = document.createElement('td');
+  if (v === null || v === undefined) { td.textContent = 'NULL'; td.className = 'null'; return td; }
+  if (v instanceof Uint8Array) { td.textContent = `BLOB (${v.length} bytes)`; td.className = 'blob'; return td; }
+  if (typeof v === 'number' || typeof v === 'bigint') { td.textContent = String(v); td.style.textAlign = 'right'; return td; }
+  td.textContent = String(v);
+  return td;
+};
+
+function renderTables() {
+  tablesEl.textContent = '';
+  tablesEmpty.hidden = db.tables.length > 0;
+  for (const t of db.tables) {
+    const li = document.createElement('li');
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = t.name;
+    b.setAttribute('aria-current', t.name === current ? 'true' : 'false');
+    const small = document.createElement('small');
+    const cols = t.columns ? `${t.columns.length} columns` : 'virtual table';
+    small.textContent = t.withoutRowid ? `${cols} · WITHOUT ROWID` : cols;
+    b.append(small);
+    b.addEventListener('click', () => { current = t.name; renderTables(); renderRows(); });
+    li.append(b);
+    tablesEl.append(li);
+  }
+}
+
+function renderRows() {
+  rowsEl.textContent = '';
+  const t = db.tables.find((x) => x.name === current);
+  if (!t) { rowsEl.innerHTML = '<p class="empty">Pick a table to see its first rows.</p>'; return; }
+  let rows;
+  try {
+    rows = db.records(t.name);
+  } catch (e) {
+    rowsEl.innerHTML = `<p class="empty">Cannot show rows: ${escapeHtml(e.message)}</p>`;
+    return;
+  }
+  const shown = rows.slice(0, MAX_ROWS);
+  const wrap = document.createElement('div');
+  wrap.className = 'scroll';
+  const table = document.createElement('table');
+  const thead = document.createElement('thead');
+  const hr = document.createElement('tr');
+  for (const c of t.columns) { const th = document.createElement('th'); th.scope = 'col'; th.textContent = c; hr.append(th); }
+  thead.append(hr);
+  const tbody = document.createElement('tbody');
+  for (const r of shown) {
+    const tr = document.createElement('tr');
+    for (const c of t.columns) tr.append(cell(r[c]));
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  wrap.append(table);
+  rowsEl.append(wrap);
+  const note = document.createElement('p');
+  note.className = 'hint';
+  note.textContent = rows.length > MAX_ROWS ? `Showing first ${MAX_ROWS} of ${rows.length} rows.` : `${rows.length} row${rows.length === 1 ? '' : 's'}.`;
+  rowsEl.append(note);
+}
+
+const escapeHtml = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function open(bytes, label) {
+  clearError();
+  try {
+    db = openDatabase(bytes);
+  } catch (e) {
+    db = null; current = null;
+    tablesEl.textContent = ''; tablesEmpty.hidden = false;
+    rowsEl.innerHTML = '<p class="empty">No rows.</p>';
+    stats.textContent = '';
+    showError(`Could not read ${label}: ${e.message}`);
+    return;
+  }
+  current = db.tables[0]?.name ?? null;
+  stats.textContent = `${label} — ${bytes.length.toLocaleString()} bytes, page size ${db.header.pageSize}, ${db.header.pageCount} pages, ${db.tables.length} table${db.tables.length === 1 ? '' : 's'}, UTF-8.`;
+  renderTables();
+  renderRows();
+}
+
+$('file').addEventListener('change', async (ev) => {
+  const f = ev.target.files?.[0];
+  if (!f) return;
+  open(new Uint8Array(await f.arrayBuffer()), f.name);
+});
+
+$('sample').addEventListener('click', async () => {
+  try {
+    const res = await fetch('sample.db');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    open(new Uint8Array(await res.arrayBuffer()), 'sample.db');
+  } catch (e) {
+    showError(`Could not load sample.db: ${e.message}`);
+  }
+});
+</script>
+</body>
+</html>
