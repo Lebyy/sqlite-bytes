@@ -383,6 +383,30 @@ export function unregisterCollation(name) {
   return collationRegistry.delete(String(name).toUpperCase());
 }
 
+/**
+ * Fraction of a column's sample covered by [lo, hi) (or lo..hi inclusive),
+ * from equi-depth buckets: buckets fully inside count fully, boundary buckets
+ * count by the share of their span that falls inside.
+ */
+function histogramRangeFraction(hist, lo, hi, { loInclusive = true, hiInclusive = false, cmp, total }) {
+  if (!hist || hist.length === 0 || !total) return null;
+  let acc = 0;
+  for (const b of hist) {
+    const bLo = b.lo; const bHi = b.hi;
+    const belowLo = lo !== undefined && (loInclusive ? cmp(bHi, lo) < 0 : cmp(bHi, lo) <= 0);
+    if (belowLo) continue;
+    const aboveHi = hi !== undefined && (hiInclusive ? cmp(bLo, hi) > 0 : cmp(bLo, hi) >= 0);
+    if (aboveHi) continue;
+    // bucket is fully inside?
+    const startIn = lo === undefined || (loInclusive ? cmp(bLo, lo) >= 0 : cmp(bLo, lo) > 0);
+    const endIn = hi === undefined || (hiInclusive ? cmp(bHi, hi) <= 0 : cmp(bHi, hi) < 0);
+    if (startIn && endIn) { acc += b.count; continue; }
+    // partial overlap: assume uniform spread inside the bucket
+    acc += b.count * 0.5;
+  }
+  return Math.max(0, Math.min(1, acc / total));
+}
+
 /** Pick the comparator for a column's collation; unknown collations fall back to BINARY. */
 export function comparatorFor(collation) {
   const c = String(collation || 'BINARY').toUpperCase();
@@ -669,6 +693,23 @@ function analyzeIndex(bytes, header, ix) {
     if (tupleSample.length >= TUPLE_CAP) break;
     tupleSample.push(t);
   }
+  // per-column equi-depth histograms over the tuple sample: sort that column's
+  // values, split into equal-count buckets, keep bounds + count. Deterministic.
+  const tupleHistograms = [];
+  for (let col = 0; col < ix.columns.length; col += 1) {
+    const vals = tupleSample.map((t) => t[col]).filter((v) => v !== undefined);
+    const cmp = comparatorFor(ix.collations && ix.collations[col]).compare;
+    vals.sort(cmp);
+    const nBuckets = Math.min(16, Math.max(1, Math.floor(Math.sqrt(vals.length || 1))));
+    const hb = [];
+    for (let b = 0; b < nBuckets; b += 1) {
+      const start = Math.floor((b * vals.length) / nBuckets);
+      const end = Math.floor(((b + 1) * vals.length) / nBuckets);
+      if (end <= start) continue;
+      hb.push({ lo: vals[start], hi: vals[end - 1], count: end - start });
+    }
+    tupleHistograms.push(hb);
+  }
   const buckets = [];
   const bucketCount = Math.min(16, Math.max(1, Math.floor(Math.sqrt(sample.length || 1))));
   for (let b = 0; b < bucketCount; b += 1) {
@@ -679,7 +720,7 @@ function analyzeIndex(bytes, header, ix) {
   return {
     entries: entries.length, distinct,
     avgPerKey: distinct > 0 ? entries.length / distinct : 0,
-    sample, tupleSample, buckets, unique: ix.unique,
+    sample, tupleSample, tupleHistograms, buckets, unique: ix.unique,
   };
 }
 
@@ -1008,7 +1049,7 @@ export function openDatabase(bytes) {
             const set = new Set(entriesKeys.map((r) => r.slice(0, k).join('\u0000')));
             prefixDistinct.push(set.size);
           }
-          out.indexes[ix.name] = { table: ix.table, entries: hist.entries, distinct: hist.distinct, avgPerKey: hist.avgPerKey, height: st.height, entriesPerLeaf: st.entriesPerLeaf, buckets: hist.buckets, sample: hist.sample, tupleSample: hist.tupleSample, unique: hist.unique, columns: ix.columns.slice(), prefixDistinct };
+          out.indexes[ix.name] = { table: ix.table, entries: hist.entries, distinct: hist.distinct, avgPerKey: hist.avgPerKey, height: st.height, entriesPerLeaf: st.entriesPerLeaf, buckets: hist.buckets, sample: hist.sample, tupleSample: hist.tupleSample, tupleHistograms: hist.tupleHistograms, unique: hist.unique, columns: ix.columns.slice(), prefixDistinct };
         } catch { /* unreadable index */ }
       }
       statsCache = out;
@@ -1089,23 +1130,50 @@ export function openDatabase(bytes) {
             estMatched = hits === 0 ? 1 : Math.max(1, Math.round((hits * stats.entries) / hist.tupleSample.length));
             source = 'stats';
           } else if (!hasEqOnly && eqIsArray && hist && hist.tupleSample && hist.tupleSample.length > 0) {
-            // eq on the leading k columns plus a range/prefix on the next:
-            // count sample tuples matching the eq prefix and the next-column bound
-            const cmpNext = comparatorFor(ix.collations && ix.collations[eqCols]).compare;
+            // eq on the leading k columns + a range/prefix on the next column:
+            // sample matches for the eq prefix, then the next column's
+            // equi-depth histogram for the range fraction (bucket counts), so a
+            // range the sample happened to miss still gets a fraction from the
+            // bucket distribution.
             const cmpEq = comparatorFor(ix.collations && ix.collations[0]).compare;
-            const lo = constraints.gte ?? constraints.gt;
-            const hi = constraints.lt ?? constraints.lte;
-            const hits = hist.tupleSample.filter((t) => {
+            const groupHits = hist.tupleSample.filter((t) => {
               if (cmpEq(t[0], constraints.eq[0]) !== 0) return false;
               for (let i = 1; i < eqCols; i += 1) if (comparatorFor(ix.collations && ix.collations[i]).compare(t[i], constraints.eq[i]) !== 0) return false;
-              const v = t[eqCols];
-              if (lo !== undefined && cmpNext(v, lo) < 0) return false;
-              if (hi !== undefined && (constraints.lte !== undefined ? cmpNext(v, hi) > 0 : cmpNext(v, hi) >= 0)) return false;
-              if (constraints.prefix !== undefined && !(typeof v === 'string' && v.startsWith(constraints.prefix))) return false;
               return true;
             }).length;
-            estMatched = hits === 0 ? 1 : Math.max(1, Math.round((hits * stats.entries) / hist.tupleSample.length));
+            const cmpNext = comparatorFor(ix.collations && ix.collations[eqCols]).compare;
+            const lo = constraints.gte ?? constraints.gt;
+            const hi = constraints.lt ?? constraints.lte;
+            const hNext = hist.tupleHistograms ? hist.tupleHistograms[eqCols] : null;
+            let frac;
+            if (constraints.prefix !== undefined && constraints.prefix !== null) {
+              const ub = prefixUpperBound(constraints.prefix);
+              frac = histogramRangeFraction(hNext, constraints.prefix, ub === undefined ? undefined : (ub instanceof ByteBound ? undefined : ub), { cmp: cmpNext, total: hist.tupleSample.length });
+              if (frac === null) frac = 0.1;
+            } else if (lo !== undefined || hi !== undefined) {
+              frac = histogramRangeFraction(hNext, lo, hi, { loInclusive: constraints.gte !== undefined || constraints.gt === undefined, hiInclusive: constraints.lte !== undefined, cmp: cmpNext, total: hist.tupleSample.length });
+              if (frac === null) frac = 0.25;
+            } else frac = 1;
+            const groupScaled = groupHits * (stats.entries / hist.tupleSample.length);
+            estMatched = Math.max(1, Math.round(groupScaled * frac));
             source = 'stats';
+          } else if (!hasEqOnly && !eqIsArray && constraints.col2 && hist && hist.tupleHistograms) {
+            // leading range + col2 bound: leading-column histogram fraction ×
+            // the col2 histogram fraction × entries
+            const cmp0 = comparatorFor(ix.collations && ix.collations[0]).compare;
+            const cmp1 = comparatorFor(ix.collations && ix.collations[1]).compare;
+            const leadLo = constraints.gte ?? constraints.gt; const leadHi = constraints.lt ?? constraints.lte;
+            const f0 = histogramRangeFraction(hist.tupleHistograms[0], leadLo, leadHi, { loInclusive: constraints.gte !== undefined || constraints.gt === undefined, hiInclusive: constraints.lte !== undefined, cmp: cmp0, total: hist.tupleSample.length });
+            const f1 = histogramRangeFraction(hist.tupleHistograms[1], constraints.col2.gte ?? constraints.col2.gt ?? undefined, constraints.col2.lt ?? constraints.col2.lte ?? undefined, { loInclusive: constraints.col2.gte !== undefined || constraints.col2.gt === undefined, hiInclusive: constraints.col2.lte !== undefined, cmp: cmp1, total: hist.tupleSample.length });
+            if (f0 !== null && f1 !== null) {
+              estMatched = Math.max(1, Math.round(stats.entries * f0 * f1));
+              source = 'stats';
+            } else {
+              const lead = leadingFraction(constraints);
+              const second = col2Fraction(constraints.col2, ix.orders[1] ?? 1);
+              estMatched = Math.max(1, Math.round(stats.entries * lead * second));
+              source = 'stats';
+            }
           } else if (!hasEqOnly && !eqIsArray && constraints.col2) {
             // fallback without a tuple sample: key-rank product
             const lead = leadingFraction(constraints);

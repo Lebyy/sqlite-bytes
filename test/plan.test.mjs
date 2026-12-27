@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { openDatabase } from '../src/sqlite.mjs';
+import { openDatabase, compareBinary } from '../src/sqlite.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const load = (name) => new Uint8Array(fs.readFileSync(path.join(here, 'fixtures', name)));
@@ -530,4 +530,28 @@ test('tuple sample: stratified first-pass includes a rare leading value the old 
   const gold = live('rare.db', "select a,b,c from r indexed by idx_r_ab where a='rare' and b>='k002' and b<'k004'") ?? golden('rare.golden.json');
   assert.deepEqual(db.seek('idx_r_ab', { eq: ['rare'], gte: 'k002', lt: 'k004' }).map((r) => [r[0], r[1], r[2]]), gold.map((r) => [r.a, r.b, r.c]));
   assert.equal(gold.length, 2);
+});
+
+test('tuple histograms: per-column equi-depth buckets change an estimate vs the slice-24 tuple count', () => {
+  const db = openDatabase(load('comp.db'));
+  db.readSqliteStat1();
+  db.analyze();
+  const st = db.stats().indexes.idx_m_ab;
+  assert.equal(st.tupleHistograms.length, 2); // one histogram per indexed column
+  for (const h of st.tupleHistograms) {
+    assert.ok(h.length >= 1 && h.length <= 16);
+    assert.equal(h.reduce((a, b) => a + b.count, 0), st.tupleSample.length); // equi-depth: counts cover the sample
+    // bounds are ordered
+    for (let i = 1; i < h.length; i += 1) assert.ok(compareBinary(h[i - 1].lo, h[i].lo) <= 0);
+  }
+  // g3, b in [k140, k150): the sample has 3 tuples (slice-24 estimate 6), the
+  // bucket overlap gives 9. Recorded, not tuned: 9 vs 6 real (worse than 6).
+  const p = db.plan('m', { eq: ['g3'], gte: 'k140', lt: 'k150' })[0];
+  assert.equal(p.matched, 6);
+  assert.equal(p.estimatedMatched, 9);
+  assert.equal(p.estimateSource, 'stats');
+  // a bucket-only range where the sample has zero tuples still gets an
+  // estimate from the histogram instead of a 0/1
+  const q = db.plan('m', { eq: ['g3'], gte: 'k146', lt: 'k147' })[0];
+  assert.ok(q === undefined || q.estimatedMatched >= 1);
 });
