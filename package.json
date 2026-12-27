@@ -1,6 +1,6 @@
 {
   "name": "sqlite-bytes",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Read SQLite database files in plain JavaScript: no WebAssembly, no native addon, no dependencies.",
   "type": "module",
   "license": "MIT",

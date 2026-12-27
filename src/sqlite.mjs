@@ -146,10 +146,11 @@ export function decodeRecord(payload) {
 
 const usableSize = (header) => header.pageSize - header.reservedBytes;
 
-/** Local payload size for a table leaf cell per the spec's maxLocal/minLocal rule. */
-function localSize(header, total) {
+/** Local payload size per the spec's maxLocal/minLocal rule. */
+function localSize(header, total, isIndex = false) {
   const u = usableSize(header);
-  const maxLocal = u - 35;
+  // table leaves keep up to usable-35; index pages use 64/255 of (usable-12)
+  const maxLocal = isIndex ? Math.floor(((u - 12) * 64) / 255) - 23 : u - 35;
   const minLocal = Math.floor(((u - 12) * 32) / 255) - 23;
   if (total <= maxLocal) return total;
   const k = minLocal + ((total - minLocal) % (u - 4));
@@ -192,6 +193,59 @@ export function walkTable(bytes, header, rootPage) {
   return rows;
 }
 
+/**
+ * Walk an index B-tree (page types 0x0a leaf, 0x02 interior) and return the
+ * decoded records in key order. Used for WITHOUT ROWID tables, whose rows
+ * live in an index B-tree keyed by the PRIMARY KEY.
+ */
+export function walkIndex(bytes, header, rootPage) {
+  const rows = [];
+  const visit = (pageNo) => {
+    const pg = page(bytes, header, pageNo);
+    const pageStart = (pageNo - 1) * header.pageSize;
+    const type = pg[0];
+    const { cells } = btreeCells(pg, 0, header, bytes);
+    if (type === 0x0a) {
+      for (const ptr of cells) {
+        const [total, p] = readVarint(pg, ptr);
+        const local = localSize(header, Number(total), true);
+        const payload = readPayload(bytes, header, pageStart, p, local, Number(total));
+        rows.push(decodeRecord(payload));
+      }
+    } else if (type === 0x02) {
+      // index interior cells carry a real key (unlike table interiors):
+      // [4-byte left child][payload size varint][payload]
+      for (const ptr of cells) {
+        visit(u32(pg, ptr));
+        const [total, p] = readVarint(pg, ptr + 4);
+        const local = localSize(header, Number(total), true);
+        const payload = readPayload(bytes, header, pageStart, p, local, Number(total));
+        rows.push(decodeRecord(payload));
+      }
+      visit(u32(pg, 8)); // right-most child pointer lives at offset 8
+    } else {
+      throw new SqliteFormatError(`page ${pageNo}: unexpected index page type 0x${type.toString(16)}`);
+    }
+  };
+  visit(rootPage);
+  return rows;
+}
+
+/**
+ * In an index record for a WITHOUT ROWID table, values appear as the PRIMARY
+ * KEY columns (in key order) followed by the remaining columns (in declared
+ * order). Return, for each record position, the declared column index.
+ */
+export function indexRecordOrder(columns, tablePk) {
+  const pk = tablePk.map((n) => {
+    const i = columns.indexOf(n);
+    if (i === -1) throw new SqliteFormatError(`PRIMARY KEY column ${n} is not in the column list`);
+    return i;
+  });
+  const rest = columns.map((_, i) => i).filter((i) => !pk.includes(i));
+  return [...pk, ...rest];
+}
+
 /** Read the sqlite_schema table (root page 1). */
 export function readSchema(bytes, header = readHeader(bytes)) {
   const rows = walkTable(bytes, header, 1);
@@ -208,7 +262,13 @@ export function tableShape(table) {
     return { name: table.name, columns: null, virtual: true, rowidAlias: -1, withoutRowid: false, tablePk: null };
   }
   const shape = parseCreateTable(table.sql);
-  return { ...shape, name: table.name, virtual: false };
+  // column-level PRIMARY KEY (e.g. `k TEXT PRIMARY KEY`) is the key list too
+  let tablePk = shape.tablePk;
+  if (!tablePk) {
+    const colPk = shape.columnDefs.filter((c) => c.primaryKey).map((c) => c.name);
+    if (colPk.length > 0) tablePk = colPk;
+  }
+  return { ...shape, name: table.name, virtual: false, tablePk };
 }
 
 /** Open a database file buffer: { header, tables }. */
@@ -239,9 +299,14 @@ export function openDatabase(bytes) {
       if (!t.columns) throw new SqlParseError(`table ${t.name} is a virtual table; columns are not read`);
       return t.columns.slice();
     },
-    /** Rows of `table` as plain JS arrays (rowid alias filled in). */
+    /** Rows of `table` as plain JS arrays in declared column order. */
     rows(tableName) {
       const t = find(tableName);
+      if (t.withoutRowid) {
+        if (!t.columns || !t.tablePk) throw new SqliteFormatError(`table ${t.name} is WITHOUT ROWID and has no PRIMARY KEY to order by`);
+        const order = indexRecordOrder(t.columns, t.tablePk);
+        return walkIndex(bytes, header, t.rootPage).map((rec) => order.map((colIdx) => rec[colIdx] ?? null));
+      }
       return walkTable(bytes, header, t.rootPage).map((r) => {
         const v = r.values.slice();
         if (t.rowidAlias !== -1) v[t.rowidAlias] = r.rowid;
@@ -258,9 +323,10 @@ export function openDatabase(bytes) {
         return o;
       });
     },
-    /** Rowids of `table` in order. */
+    /** Rowids of `table` in order (throws for WITHOUT ROWID tables). */
     rowids(tableName) {
       const t = find(tableName);
+      if (t.withoutRowid) throw new SqliteFormatError(`table ${t.name} is WITHOUT ROWID: no rowids`);
       return walkTable(bytes, header, t.rootPage).map((r) => r.rowid);
     },
   };

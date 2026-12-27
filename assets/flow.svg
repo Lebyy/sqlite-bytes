@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 240" width="1000" height="240" role="img" aria-label="Flow: bytes to header to schema to table B-tree to records to rows">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 240" width="1000" height="240" role="img" aria-label="Flow: bytes to header to schema to B-trees (table 0x0d/0x05 and index 0x0a/0x02) to records to rows">
   <rect width="1000" height="240" fill="#0b1220"/>
   <g font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" fill="#dff1ff">
     <rect x="24" y="86" width="130" height="64" rx="10" fill="#13233d" stroke="#22d3a6"/><text x="44" y="124">bytes</text>
     <rect x="194" y="86" width="130" height="64" rx="10" fill="#13233d" stroke="#7ee0ff"/><text x="212" y="112">header</text><text x="212" y="134" font-size="12" fill="#8fa8c8">100 bytes</text>
     <rect x="364" y="86" width="140" height="64" rx="10" fill="#13233d" stroke="#7ee0ff"/><text x="380" y="112">sqlite_schema</text><text x="380" y="134" font-size="12" fill="#8fa8c8">root page 1</text>
-    <rect x="544" y="86" width="150" height="64" rx="10" fill="#13233d" stroke="#7ee0ff"/><text x="560" y="112">table B-tree</text><text x="560" y="134" font-size="12" fill="#8fa8c8">0x0d / 0x05</text>
+    <rect x="544" y="86" width="150" height="64" rx="10" fill="#13233d" stroke="#7ee0ff"/><text x="560" y="112">B-trees</text><text x="560" y="134" font-size="12" fill="#8fa8c8">table 0d/05 · index 0a/02</text>
     <rect x="734" y="86" width="140" height="64" rx="10" fill="#13233d" stroke="#7ee0ff"/><text x="752" y="112">records</text><text x="752" y="134" font-size="12" fill="#8fa8c8">serial types</text>
     <rect x="914" y="86" width="62" height="64" rx="10" fill="#13233d" stroke="#22d3a6"/><text x="930" y="124">rows</text>
     <g stroke="#22d3a6" stroke-width="2" fill="none" marker-end="url(#a)">
