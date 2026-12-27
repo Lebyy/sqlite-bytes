@@ -529,6 +529,97 @@ function countTablePages(bytes, header, rootPage, lower, upper) {
   return pagesRead;
 }
 
+/**
+ * Cheap structural statistics for an index B-tree: page counts, height and
+ * entries, without decoding full payloads beyond what is needed. Used by the
+ * planner's cost model (cached per root page).
+ */
+function indexStats(bytes, header, rootPage) {
+  let pages = 0; let entries = 0; let leafPages = 0; let height = 0; let maxDepth = 0;
+  const visit = (pageNo, depth) => {
+    const pg = page(bytes, header, pageNo);
+    pages += 1;
+    maxDepth = Math.max(maxDepth, depth);
+    const type = pg[0];
+    const { cellCount } = btreeCells(pg, 0, header, bytes);
+    if (type === 0x0a) { leafPages += 1; entries += cellCount; }
+    else if (type === 0x02) {
+      entries += cellCount; // interior keys are entries too
+      for (let i = 0; i < cellCount; i += 1) {
+        const ptr = u16(pg, 12 + i * 2);
+        visit(u32(pg, ptr), depth + 1);
+      }
+      visit(u32(pg, 8), depth + 1);
+    }
+  };
+  visit(rootPage, 1);
+  height = maxDepth;
+  const entriesPerLeaf = leafPages > 0 ? Math.max(1, Math.ceil(entries / leafPages)) : Math.max(1, entries);
+  return { pages, leafPages, entries, height, entriesPerLeaf };
+}
+
+/** Cheap structural stats for a table B-tree (rowid pages, height, rows). */
+function tableStats(bytes, header, rootPage) {
+  let pages = 0; let entries = 0; let leafPages = 0; let maxDepth = 0;
+  const visit = (pageNo, depth) => {
+    const pg = page(bytes, header, pageNo);
+    pages += 1;
+    maxDepth = Math.max(maxDepth, depth);
+    const hdrOffset = pageNo === 1 ? 100 : 0;
+    const type = pg[hdrOffset];
+    const { cellCount } = btreeCells(pg, hdrOffset, header, bytes);
+    if (type === 0x0d) { leafPages += 1; entries += cellCount; }
+    else if (type === 0x05) {
+      for (let i = 0; i < cellCount; i += 1) {
+        const ptr = u16(pg, hdrOffset + 12 + i * 2);
+        visit(u32(pg, ptr), depth + 1);
+      }
+      visit(u32(pg, hdrOffset + 8), depth + 1);
+    }
+  };
+  visit(rootPage, 1);
+  return { pages, leafPages, entries, height: maxDepth, entriesPerLeaf: leafPages > 0 ? Math.max(1, Math.ceil(entries / leafPages)) : Math.max(1, entries) };
+}
+
+/** Normalise a key to a 0..1 rank for a rough range selectivity estimate. */
+function keyRank(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? Math.max(0, Math.min(1, Math.log10(Math.abs(v) + 1) / 12)) : 0.5;
+  if (typeof v === 'string') {
+    const b = new TextEncoder().encode(v);
+    let r = 0;
+    for (let i = 0; i < Math.min(b.length, 8); i += 1) r = r * 256 + b[i];
+    return r / 256 ** 8;
+  }
+  return 0.5;
+}
+
+/** Estimate how many index entries satisfy `constraints`, from stats only. */
+function estimateMatched(stats, constraints, ix) {
+  const hasEq = constraints.eq !== undefined && constraints.eq !== null;
+  const hasRange = ['gte', 'gt', 'lt', 'lte'].some((k) => constraints[k] !== undefined && constraints[k] !== null);
+  const hasPrefix = constraints.prefix !== undefined && constraints.prefix !== null;
+  if (hasEq) {
+    if (ix.unique) return 1;
+    return stats.entriesPerLeaf; // duplicates cluster in one leaf
+  }
+  let lo; let hi;
+  if (hasRange) {
+    if (constraints.gte !== undefined) lo = keyRank(constraints.gte);
+    if (constraints.gt !== undefined) lo = keyRank(constraints.gt);
+    if (constraints.lt !== undefined) hi = keyRank(constraints.lt);
+    if (constraints.lte !== undefined) hi = keyRank(constraints.lte);
+  } else if (hasPrefix) {
+    lo = keyRank(constraints.prefix);
+    const ub = prefixUpperBound(comparatorFor(ix.collations && ix.collations[0]).fold(constraints.prefix));
+    hi = ub === undefined ? 1 : (ub instanceof ByteBound ? keyRank(new TextDecoder().decode(ub.bytes)) : keyRank(ub));
+  }
+  if (lo === undefined && hi === undefined) return stats.entries;
+  if (lo === undefined) lo = 0;
+  if (hi === undefined) hi = 1;
+  const fraction = Math.max(0, Math.min(1, hi - lo));
+  return Math.max(1, Math.round(stats.entries * fraction));
+}
+
 /** Open a database file buffer: { header, tables }. */
 export function openDatabase(bytes) {
   const header = readHeader(bytes);
@@ -664,14 +755,13 @@ export function openDatabase(bytes) {
     },
     /**
      * Rank the access paths for a table given the same constraint object seek()
-     * takes ({ eq, gte, gt, lt, lte, prefix } on the leading column). For each
-     * candidate it runs the real descent and reports `pagesRead` (measured, not
-     * guessed). Candidates: each secondary index whose leading column can serve
-     * the bounds (prefix needs an ASC byte-prefix-safe collation), plus the
-     * rowid path when `eq` is a number and the table has an INTEGER PRIMARY KEY
-     * alias. Returns candidates sorted by pagesRead, then name.
+     * takes ({ eq, gte, gt, lt, lte, prefix } on the leading column).
+     * Uses a cost model: per-index entry count + B-tree height + entries per
+     * leaf give `estimatedPagesRead = height + ceil(matched / entriesPerLeaf)`.
+     * The real descent is also run as a cross-check and reported as
+     * `measuredPagesRead` (pass { measured: true } to sort by measurement).
      */
-    plan(tableName, constraints = {}) {
+    plan(tableName, constraints = {}, options = {}) {
       const t = find(tableName);
       const cands = [];
       for (const ix of indexesFor(tableName)) {
@@ -687,14 +777,29 @@ export function openDatabase(bytes) {
         try {
           const got = this.seek(ix.name, constraints);
           if (got.length === 0) continue; // this index cannot serve the bounds
-          cands.push({ kind: 'index', name: ix.name, columns: ix.columns.slice(), pagesRead: got.pagesRead, matched: got.length });
+          const stats = indexStats(bytes, header, ix.rootPage);
+          const estMatched = estimateMatched(stats, constraints, ix);
+          const estimatedPagesRead = (stats.height - 1) + Math.max(1, Math.ceil(estMatched / stats.entriesPerLeaf));
+          cands.push({
+            kind: 'index', name: ix.name, columns: ix.columns.slice(),
+            estimatedPagesRead, estimatedMatched: estMatched,
+            measuredPagesRead: got.pagesRead, matched: got.length,
+            stats: { entries: stats.entries, height: stats.height, entriesPerLeaf: stats.entriesPerLeaf },
+          });
         } catch { /* cannot serve these constraints */ }
       }
       if (t.rowidAlias !== -1 && typeof constraints.eq === 'number') {
         const pages = countTablePages(bytes, header, t.rootPage, constraints.eq, constraints.eq);
-        cands.push({ kind: 'rowid', name: 'rowid', columns: [t.columns[t.rowidAlias]], pagesRead: pages, matched: 1 });
+        const ts = tableStats(bytes, header, t.rootPage);
+        cands.push({
+          kind: 'rowid', name: 'rowid', columns: [t.columns[t.rowidAlias]],
+          // a rowid equality reads one root-to-leaf path: the table B-tree height
+          estimatedPagesRead: ts.height, estimatedMatched: 1, measuredPagesRead: pages, matched: 1,
+          stats: { entries: ts.entries, height: ts.height, entriesPerLeaf: ts.entriesPerLeaf },
+        });
       }
-      cands.sort((a, b) => a.pagesRead - b.pagesRead || b.matched - a.matched || String(a.name).localeCompare(String(b.name)));
+      const key = options.measured ? (c) => c.measuredPagesRead : (c) => c.estimatedPagesRead;
+      cands.sort((a, b) => key(a) - key(b) || b.matched - a.matched || String(a.name).localeCompare(String(b.name)));
       return cands;
     },
     /** Alias for plan(). */

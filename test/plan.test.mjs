@@ -29,7 +29,9 @@ test('plan: equality picks the matching index and prices it with a real descent'
   assert.equal(plan[0].kind, 'index');
   assert.equal(plan[0].name, 'idx_items_name');
   assert.equal(plan[0].matched, 1);
-  assert.ok(plan[0].pagesRead >= 1);
+  assert.ok(plan[0].measuredPagesRead >= 1);
+  assert.ok(plan[0].estimatedPagesRead >= 1);
+  assert.ok(plan[0].stats.entries >= 1);
   // an index whose leading column does not match is dropped entirely
   assert.deepEqual(plan.map((c) => c.name), ['idx_items_name']);
   // unique index equality
@@ -45,7 +47,8 @@ test('plan: ranges and prefixes rank by measured pagesRead', () => {
   const pre = wk.plan('events', { prefix: 'event-01' });
   assert.equal(pre[0].name, 'idx_events_name');
   assert.equal(pre[0].matched, 100);
-  assert.equal(pre[0].pagesRead, 2);
+  assert.equal(pre[0].measuredPagesRead, 2);
+  assert.equal(pre[0].estimatedPagesRead, 2);
   // multi-column index serves the leading column
   const idx = openDatabase(load('indexes.db'));
   assert.equal(idx.plan('multi', { eq: 'p' })[0].name, 'idx_multi_xy');
@@ -62,7 +65,8 @@ test('plan: numeric rowid equality is a candidate when the table has an INTEGER 
   const db = openDatabase(load('indexes.db'));
   const p = db.plan('items', { eq: 2 });
   assert.equal(p[0].kind, 'rowid');
-  assert.equal(p[0].pagesRead, 1);
+  assert.equal(p[0].measuredPagesRead, 1);
+  assert.equal(p[0].estimatedPagesRead, 1);
   assert.equal(p[0].matched, 1);
   // a table without a rowid alias offers no rowid path (dup: UNIQUE(a,b), no INTEGER PK)
   const other = openDatabase(load('indexes.db'));
@@ -112,11 +116,53 @@ test('plan: sqlite3 EXPLAIN QUERY PLAN agreement, with disagreements recorded no
     }
   }
   // Disagreements are recorded, not tuned away:
-  //  - a LIKE is a SCAN for sqlite3; our `prefix` constraint is stronger and offers the index;
-  //  - for `w >= 'caf' collate binary` sqlite3 uses idx_words_bin, while we rank the
-  //    NOCASE DESC index first because it reads fewer pages (2 vs 3) for the same bound.
-  assert.deepEqual(disagreements, [
-    "collation.db select * from words where w >= 'caf' collate binary: plan=idx_words_nocase_desc sqlite=idx_words_bin",
+  //  - NOCASE equality: sqlite3 prefers the DESC index, we break the tie by name;
+  //  - LIKE is a SCAN for sqlite3; our `prefix` constraint is stronger and offers the index.
+  assert.deepEqual(disagreements.sort(), [
+    "collation.db select * from words where w = 'apple' collate nocase: plan=idx_words_nocase sqlite=idx_words_nocase_desc",
+    "collation.db select * from words where w = 'APPLE' collate nocase: plan=idx_words_nocase sqlite=idx_words_nocase_desc",
     "seek.db select * from events where name like 'event-01%': plan=idx_events_name sqlite=null",
+  ].sort());
+});
+
+test('cost model: estimatedPagesRead from stats vs measuredPagesRead, disagreements recorded', () => {
+  const cases = [
+    { db: 'indexes.db', table: 'items', c: { eq: 'banana' } },
+    { db: 'indexes.db', table: 'items', c: { gte: 'a', lt: 'c' } },
+    { db: 'indexes.db', table: 'items', c: { eq: 'C3' } },
+    { db: 'indexes.db', table: 'multi', c: { eq: 'p' } },
+    { db: 'indexes.db', table: 'items', c: { eq: 2 } },
+    { db: 'seek.db', table: 'events', c: { prefix: 'event-01' } },
+    { db: 'seek.db', table: 'events', c: { gte: 'event-0500', lt: 'event-0510' } },
+    { db: 'collation.db', table: 'words', c: { eq: 'APPLE' } },
+    { db: 'bytecut.db', table: 't', c: { prefix: '日' } },
+  ];
+  const mismatches = [];
+  for (const k of cases) {
+    const db = openDatabase(load(k.db));
+    for (const cand of db.plan(k.table, k.c)) {
+      assert.ok(cand.estimatedPagesRead >= 1, `${k.db} ${cand.name}: estimate must be >= 1`);
+      assert.ok(cand.measuredPagesRead >= 1);
+      assert.ok(cand.stats && typeof cand.stats.entries === 'number');
+      if (cand.estimatedPagesRead !== cand.measuredPagesRead) {
+        mismatches.push(`${k.db} ${cand.name} ${JSON.stringify(k.c)}: est=${cand.estimatedPagesRead} meas=${cand.measuredPagesRead} estMatched=${cand.estimatedMatched} matched=${cand.matched}`);
+      }
+    }
+  }
+  // Recorded, not tuned: the key-rank selectivity heuristic guesses the match count
+  // from the key's position in the key space; for a DESC index it does not flip the
+  // rank, so the estimate (2) and the measured descent (3) disagree by one page.
+  assert.deepEqual(mismatches, [
+    'collation.db idx_words_nocase {"eq":"APPLE"}: est=2 meas=3 estMatched=204 matched=2',
   ]);
+});
+
+test('cost model: { measured: true } sorts by the measured descent', () => {
+  const db = openDatabase(load('collation.db'));
+  const est = db.plan('words', { eq: 'APPLE' });
+  const meas = db.plan('words', { eq: 'APPLE' }, { measured: true });
+  assert.ok(est.length >= 2 && meas.length === est.length);
+  for (let i = 1; i < meas.length; i += 1) assert.ok(meas[i - 1].measuredPagesRead <= meas[i].measuredPagesRead);
+  // every candidate carries both numbers
+  for (const c of est) assert.ok('estimatedPagesRead' in c && 'measuredPagesRead' in c);
 });
