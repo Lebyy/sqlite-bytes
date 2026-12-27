@@ -490,6 +490,45 @@ export function prefixUpperBound(prefix) {
   return undefined;
 }
 
+/**
+ * Count pages read to find table rows with rowid in [lower, upper] (inclusive
+ * bounds; either may be undefined). Used by plan() to price the rowid path.
+ */
+function countTablePages(bytes, header, rootPage, lower, upper) {
+  let pagesRead = 0;
+  let stop = false;
+  const visit = (pageNo) => {
+    if (stop) return;
+    const pg = page(bytes, header, pageNo);
+    pagesRead += 1;
+    const hdrOffset = pageNo === 1 ? 100 : 0;
+    const type = pg[hdrOffset];
+    const { cells } = btreeCells(pg, hdrOffset, header, bytes);
+    if (type === 0x0d) {
+      for (const ptr of cells) {
+        const [rowid] = readVarint(pg, ptr);
+        const r = Number(rowid);
+        if (lower !== undefined && r < lower) continue;
+        if (upper !== undefined && r > upper) { stop = true; return; }
+      }
+    } else if (type === 0x05) {
+      for (const ptr of cells) {
+        const child = u32(pg, ptr);
+        const [key] = readVarint(pg, ptr + 4);
+        if (lower !== undefined && Number(key) < lower) continue;
+        if (upper !== undefined && Number(key) > upper) { stop = true; return; }
+        visit(child);
+        if (stop) return;
+      }
+      visit(u32(pg, hdrOffset + 8));
+    } else {
+      throw new SqliteFormatError(`page ${pageNo}: unexpected table page type 0x${type.toString(16)}`);
+    }
+  };
+  visit(rootPage);
+  return pagesRead;
+}
+
 /** Open a database file buffer: { header, tables }. */
 export function openDatabase(bytes) {
   const header = readHeader(bytes);
@@ -622,6 +661,45 @@ export function openDatabase(bytes) {
       if (eq !== undefined && eq !== null) entries = entries.filter((e) => compareEntry(e, eq, orders, collations) === 0);
       Object.defineProperty(entries, 'pagesRead', { value: scan.pagesRead, enumerable: false });
       return entries;
+    },
+    /**
+     * Rank the access paths for a table given the same constraint object seek()
+     * takes ({ eq, gte, gt, lt, lte, prefix } on the leading column). For each
+     * candidate it runs the real descent and reports `pagesRead` (measured, not
+     * guessed). Candidates: each secondary index whose leading column can serve
+     * the bounds (prefix needs an ASC byte-prefix-safe collation), plus the
+     * rowid path when `eq` is a number and the table has an INTEGER PRIMARY KEY
+     * alias. Returns candidates sorted by pagesRead, then name.
+     */
+    plan(tableName, constraints = {}) {
+      const t = find(tableName);
+      const cands = [];
+      for (const ix of indexesFor(tableName)) {
+        if (!ix.columns || ix.columns.length === 0) continue;
+        if (!ix.orders || ix.orders.length === 0) continue;
+        if (ix.where) continue; // partial index: cannot be used without a predicate check
+        if (constraints.prefix !== undefined && constraints.prefix !== null) {
+          if (ix.orders[0] === -1) continue;
+          if (!comparatorFor(ix.collations && ix.collations[0]).prefixSafe) continue;
+        }
+        if (constraints.eq === undefined && constraints.gte === undefined && constraints.gt === undefined
+            && constraints.lt === undefined && constraints.lte === undefined && (constraints.prefix === undefined || constraints.prefix === null)) continue;
+        try {
+          const got = this.seek(ix.name, constraints);
+          if (got.length === 0) continue; // this index cannot serve the bounds
+          cands.push({ kind: 'index', name: ix.name, columns: ix.columns.slice(), pagesRead: got.pagesRead, matched: got.length });
+        } catch { /* cannot serve these constraints */ }
+      }
+      if (t.rowidAlias !== -1 && typeof constraints.eq === 'number') {
+        const pages = countTablePages(bytes, header, t.rootPage, constraints.eq, constraints.eq);
+        cands.push({ kind: 'rowid', name: 'rowid', columns: [t.columns[t.rowidAlias]], pagesRead: pages, matched: 1 });
+      }
+      cands.sort((a, b) => a.pagesRead - b.pagesRead || b.matched - a.matched || String(a.name).localeCompare(String(b.name)));
+      return cands;
+    },
+    /** Alias for plan(). */
+    chooseIndex(tableName, constraints = {}) {
+      return this.plan(tableName, constraints);
     },
     /**
      * Secondary indexes of `table` (or all): name, table, root page, columns,
