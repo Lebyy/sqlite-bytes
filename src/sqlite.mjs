@@ -4,6 +4,8 @@
 // Scope: UTF-8 databases, table B-trees (leaf 0x0D, interior 0x05),
 // record decoding, overflow-page chains. See README limits.
 
+import { parseCreateTable, SqlParseError } from './sql-parse.mjs';
+
 const MAGIC = 'SQLite format 3\u0000';
 
 export class SqliteFormatError extends Error {
@@ -190,32 +192,6 @@ export function walkTable(bytes, header, rootPage) {
   return rows;
 }
 
-/**
- * If a table has an INTEGER PRIMARY KEY column (the rowid alias), return its
- * 0-based column index; the record stores NULL there and the rowid is the value.
- */
-export function rowidAliasColumn(sql) {
-  if (typeof sql !== 'string') return -1;
-  const open = sql.indexOf('(');
-  const close = sql.lastIndexOf(')');
-  if (open === -1 || close === -1) return -1;
-  const body = sql.slice(open + 1, close);
-  // split top-level commas
-  const cols = [];
-  let depth = 0; let cur = '';
-  for (const ch of body) {
-    if (ch === '(') depth += 1;
-    if (ch === ')') depth -= 1;
-    if (ch === ',' && depth === 0) { cols.push(cur.trim()); cur = ''; } else cur += ch;
-  }
-  cols.push(cur.trim());
-  for (let i = 0; i < cols.length; i += 1) {
-    const c = cols[i].replace(/\s+/g, ' ').toUpperCase();
-    if (/\bINTEGER\s+PRIMARY\s+KEY\b/.test(c) && !/\bPRIMARY\s+KEY\s*(ASC|DESC)?\s*,/.test('')) return i;
-  }
-  return -1;
-}
-
 /** Read the sqlite_schema table (root page 1). */
 export function readSchema(bytes, header = readHeader(bytes)) {
   const rows = walkTable(bytes, header, 1);
@@ -225,30 +201,72 @@ export function readSchema(bytes, header = readHeader(bytes)) {
   return entries.filter((e) => e.type === 'table' && typeof e.name === 'string');
 }
 
+/** Parse a table's CREATE TABLE SQL into { columns, rowidAlias, withoutRowid, ... }. */
+export function tableShape(table) {
+  if (typeof table.sql !== 'string') throw new SqlParseError(`table ${table.name} has no SQL text`);
+  if (/^\s*CREATE\s+VIRTUAL\s+TABLE/i.test(table.sql)) {
+    return { name: table.name, columns: null, virtual: true, rowidAlias: -1, withoutRowid: false, tablePk: null };
+  }
+  const shape = parseCreateTable(table.sql);
+  return { ...shape, name: table.name, virtual: false };
+}
+
 /** Open a database file buffer: { header, tables }. */
 export function openDatabase(bytes) {
   const header = readHeader(bytes);
   if (header.encoding !== 'utf-8') throw new SqliteFormatError(`unsupported text encoding ${header.encoding}`);
-  const tables = readSchema(bytes, header);
+  const tables = readSchema(bytes, header).map((t) => {
+    let shape;
+    try {
+      shape = tableShape(t);
+    } catch (e) {
+      if (e instanceof SqlParseError) throw new SqlParseError(`cannot parse SQL for table ${t.name}: ${e.message}`);
+      throw e;
+    }
+    return { ...t, columns: shape.columns, rowidAlias: shape.rowidAlias, withoutRowid: shape.withoutRowid, virtual: shape.virtual, tablePk: shape.tablePk };
+  });
+  const find = (tableName) => {
+    const t = tables.find((x) => x.name === tableName);
+    if (!t) throw new SqliteFormatError(`no such table: ${tableName}`);
+    return t;
+  };
   return {
     header,
     tables,
-    /** Rows of `table` as plain JS values (rowid alias columns filled in). */
+    /** Column names of `table` (from its CREATE TABLE SQL). */
+    columns(tableName) {
+      const t = find(tableName);
+      if (!t.columns) throw new SqlParseError(`table ${t.name} is a virtual table; columns are not read`);
+      return t.columns.slice();
+    },
+    /** Rows of `table` as plain JS arrays (rowid alias filled in). */
     rows(tableName) {
-      const t = tables.find((x) => x.name === tableName);
-      if (!t) throw new SqliteFormatError(`no such table: ${tableName}`);
-      const alias = rowidAliasColumn(t.sql);
+      const t = find(tableName);
       return walkTable(bytes, header, t.rootPage).map((r) => {
         const v = r.values.slice();
-        if (alias !== -1) v[alias] = r.rowid;
+        if (t.rowidAlias !== -1) v[t.rowidAlias] = r.rowid;
         return v;
       });
     },
-    /** Rows as objects keyed by column name (from CREATE TABLE parsing is not done; use PRAGMA-free helper). */
+    /** Rows of `table` as objects keyed by column name. */
+    records(tableName) {
+      const t = find(tableName);
+      if (!t.columns) throw new SqlParseError(`table ${t.name} is a virtual table; use rows() or read columns yourself`);
+      return this.rows(tableName).map((v) => {
+        const o = {};
+        for (let i = 0; i < t.columns.length; i += 1) o[t.columns[i]] = v[i] === undefined ? null : v[i];
+        return o;
+      });
+    },
+    /** Rowids of `table` in order. */
     rowids(tableName) {
-      const t = tables.find((x) => x.name === tableName);
-      if (!t) throw new SqliteFormatError(`no such table: ${tableName}`);
+      const t = find(tableName);
       return walkTable(bytes, header, t.rootPage).map((r) => r.rowid);
     },
   };
+}
+
+/** Kept for callers of slice 1: 0-based index of an INTEGER PRIMARY KEY alias, or -1. */
+export function rowidAliasColumn(sql) {
+  try { return parseCreateTable(sql).rowidAlias; } catch { return -1; }
 }
