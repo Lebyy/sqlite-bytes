@@ -9,6 +9,14 @@ import { openDatabase } from '../src/sqlite.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const load = (name) => new Uint8Array(fs.readFileSync(path.join(here, 'fixtures', name)));
+const golden = (name) => JSON.parse(fs.readFileSync(path.join(here, 'fixtures', name), 'utf8'));
+const live = (db, sql) => {
+  try {
+    const out = execFileSync('sqlite3', ['-json', path.join(here, 'fixtures', db), sql], { encoding: 'utf8' }).trim();
+    if (out) return JSON.parse(out);
+  } catch { /* no sqlite3 on PATH */ }
+  return null;
+};
 
 /** sqlite3's chosen access path for a WHERE clause: the index name, "rowid", or null for SCAN. */
 const eqp = (db, sql) => {
@@ -325,4 +333,58 @@ test('plan(): multi-column equality uses the prefix distinct count for estimated
   assert.deepEqual(db.seek('idx_multi_xy', { eq: ['p', 'q'] }), [['p', 'q', 1]]);
   // measured descent still the cross-check
   assert.ok(two.measuredPagesRead >= 1);
+});
+
+test('composite: eq on the leading column + range on the next (seek and plan)', () => {
+  const db = openDatabase(load('comp.db'));
+  db.analyze();
+  const range = db.seek('idx_m_ab', { eq: ['g3'], gte: 'k020', lt: 'k030' });
+  const gold = live('comp.db', "select a,b,c from m indexed by idx_m_ab where a='g3' and b>='k020' and b<'k030'") ?? golden('comp-range.golden.json');
+  assert.equal(range.length, 6);
+  assert.deepEqual(range.map((r) => [r[0], r[1], r[2]]), gold.map((r) => [r.a, r.b, r.c]));
+  // full eq on the leading column
+  const eq = db.seek('idx_m_ab', { eq: ['g3'] });
+  const goldEq = live('comp.db', "select a,b,c from m indexed by idx_m_ab where a='g3'") ?? golden('comp-eq.golden.json');
+  assert.equal(eq.length, 90);
+  assert.deepEqual(eq.map((r) => [r[0], r[1], r[2]]), goldEq.map((r) => [r.a, r.b, r.c]));
+  // plan: source stats; for eq-array + range the estimate is
+  // entries/distinct(prefix k) × a key-rank range fraction — recorded, not
+  // tuned: it underestimates here (est 1 vs 6 real matches) because the range
+  // fraction on the next column is a guess.
+  const p = db.plan('m', { eq: ['g3'], gte: 'k020', lt: 'k030' }).find((c) => c.name === 'idx_m_ab');
+  assert.equal(p.estimateSource, 'stats');
+  assert.equal(p.matched, 6);
+  assert.equal(p.measuredPagesRead, 2);
+  assert.equal(p.estimatedMatched, 1);
+  assert.ok(p.estimatedPagesRead >= 1);
+  // eq only: entries / distinct(a)
+  const eqPlan = db.plan('m', { eq: ['g3'] }).find((c) => c.name === 'idx_m_ab');
+  assert.equal(eqPlan.estimatedMatched, 90);
+  assert.equal(eqPlan.matched, 90);
+});
+
+test('composite: sqlite3 EQP agreement on the composite fixture; disagreements recorded', () => {
+  const db = openDatabase(load('comp.db'));
+  db.analyze();
+  const eqp = (sql) => {
+    try {
+      const out = execFileSync('sqlite3', [path.join(here, 'fixtures/comp.db'), `explain query plan ${sql}`], { encoding: 'utf8' });
+      const m = /USING (?:COVERING )?INDEX (\S+)/.exec(out);
+      return m ? m[1] : null;
+    } catch { return undefined; }
+  };
+  const cases = [
+    { sql: "select * from m where a='g3' and b>='k020' and b<'k030'", c: { eq: ['g3'], gte: 'k020', lt: 'k030' } },
+    { sql: "select * from m where a='g3'", c: { eq: ['g3'] } },
+    { sql: "select * from m where a='g3' and b='k023'", c: { eq: ['g3', 'k023'] } },
+  ];
+  const disagreements = [];
+  for (const k of cases) {
+    const plan = db.plan('m', k.c);
+    const chosen = plan.length ? plan[0].name : null;
+    const sqlite = eqp(k.sql);
+    if (sqlite === undefined) continue;
+    if (chosen !== sqlite) disagreements.push(`${k.sql}: plan=${chosen} sqlite=${sqlite}`);
+  }
+  assert.deepEqual(disagreements, []);
 });

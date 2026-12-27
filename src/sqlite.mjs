@@ -801,23 +801,37 @@ export function openDatabase(bytes) {
           throw new SqliteFormatError(`prefix seek needs a byte-prefix-safe collation on the leading column (${info.name} is not; prefix-safe: ${prefixSafeCollations().join(', ')})`);
         }
       }
-      // The descent starts at the strongest lower bound; equality is a lower
-      // bound plus a filter, so the scan can stop at the upper bound.
+      // Bounds may be scalars (on the leading column) or arrays (per column).
+      // `eq` plus a scalar range means: fix the eq columns, then range on the
+      // next column — `eq: ['p'], gte: 'q'` -> lower bound ['p', 'q'].
+      const eqArr = eq === undefined || eq === null ? null : (Array.isArray(eq) ? eq : [eq]);
+      const withPrefix = (b) => {
+        if (b === undefined || b === null) return b;
+        if (eqArr && !Array.isArray(b) && eqArr.length >= 1) return [...eqArr, b];
+        return b;
+      };
       let lower; let upper;
-      if (gte !== undefined && gte !== null) lower = gte;
-      else if (gt !== undefined && gt !== null) lower = gt;
-      else if (eq !== undefined && eq !== null) lower = eq;
+      if (gte !== undefined && gte !== null) lower = withPrefix(gte);
+      else if (gt !== undefined && gt !== null) lower = withPrefix(gt);
+      else if (eqArr) lower = eqArr;
       else if (prefix !== undefined && prefix !== null) lower = comparatorFor(collations[0]).fold(prefix);
-      if (lt !== undefined && lt !== null) upper = lt;
-      else if (lte !== undefined && lte !== null) upper = lte;
-      else if (prefix !== undefined && prefix !== null) upper = prefixUpperBound(comparatorFor(collations[0]).fold(prefix)); // stop at the end of the prefix range (folded key)
+      if (lt !== undefined && lt !== null) upper = withPrefix(lt);
+      else if (lte !== undefined && lte !== null) upper = withPrefix(lte);
+      else if (prefix !== undefined && prefix !== null) {
+        const fold = (v) => comparatorFor(collations[0]).fold(v);
+        const ub = prefixUpperBound(fold(prefix));
+        upper = eqArr && eqArr.length >= 1 ? (ub === undefined ? undefined : [...eqArr, ub]) : ub;
+      }
 
       const inclusiveUpper = lte !== undefined && lte !== null;
       const scan = scanIndex(bytes, header, ix.rootPage, lower, upper, prefix ?? null, orders, !inclusiveUpper, collations);
       let entries = scan.entries;
       // gt excludes the bound itself; eq keeps only exact leading-column matches
-      if (gt !== undefined && gt !== null) entries = entries.filter((e) => compareEntry(e, gt, orders, collations) > 0);
-      if (eq !== undefined && eq !== null) entries = entries.filter((e) => compareEntry(e, eq, orders, collations) === 0);
+      if (gt !== undefined && gt !== null) {
+        const bound = withPrefix(gt);
+        entries = entries.filter((e) => compareEntry(e, bound, orders, collations) > 0);
+      }
+      if (eqArr) entries = entries.filter((e) => compareEntry(e, eqArr, orders, collations) === 0);
       Object.defineProperty(entries, 'pagesRead', { value: scan.pagesRead, enumerable: false });
       return entries;
     },
@@ -914,9 +928,23 @@ export function openDatabase(bytes) {
           // multi-column equality: the leading k columns are fixed, so the
           // estimate is entries / distinct(prefix k) from analyze() stats.
           const eqCols = Array.isArray(constraints.eq) ? constraints.eq.length : 1;
+          const eqIsArray = Array.isArray(constraints.eq);
           let estMatched; let source;
-          if (hasEqOnly && eqCols > 1 && hist && hist.prefixDistinct && hist.prefixDistinct[eqCols - 1] > 0) {
+          if (hasEqOnly && eqIsArray && hist && hist.prefixDistinct && hist.prefixDistinct[eqCols - 1] > 0) {
             estMatched = Math.max(1, Math.round(stats.entries / hist.prefixDistinct[eqCols - 1]));
+            source = 'stats';
+          } else if (!hasEqOnly && eqIsArray && hist && hist.prefixDistinct && hist.prefixDistinct[eqCols - 1] > 0) {
+            // eq on the leading k columns plus a range/prefix on the next:
+            // entries / distinct(prefix k) × the range fraction of the next column
+            const perPrefix = stats.entries / hist.prefixDistinct[eqCols - 1];
+            const lo = constraints.gte ?? constraints.gt;
+            const hi = constraints.lt ?? constraints.lte;
+            let frac = 0.5;
+            if (lo !== undefined && hi !== undefined) {
+              const d = Math.abs(keyRank(hi) - keyRank(lo));
+              frac = Math.min(1, Math.max(0.01, d));
+            } else if (lo !== undefined || hi !== undefined) frac = 0.25;
+            estMatched = Math.max(1, Math.round(perPrefix * frac));
             source = 'stats';
           } else if (stat1 && hasEqOnly && !ix.unique && eqCols === 1) {
             estMatched = Math.max(1, Math.round(stat1.avgPerKey));
