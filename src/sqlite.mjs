@@ -581,6 +581,72 @@ function tableStats(bytes, header, rootPage) {
   return { pages, leafPages, entries, height: maxDepth, entriesPerLeaf: leafPages > 0 ? Math.max(1, Math.ceil(entries / leafPages)) : Math.max(1, entries) };
 }
 
+/**
+ * Build in-memory statistics for an index from the real leaf entries:
+ * entry count, distinct leading keys, average entries per distinct key, and a
+ * bounded deterministic sample of leading keys (stride through the sorted
+ * entries) used as an equi-depth histogram.
+ */
+function analyzeIndex(bytes, header, ix) {
+  const entries = walkIndex(bytes, header, ix.rootPage);
+  const keys = entries.map((e) => e[0]);
+  const distinctSet = new Set(keys.map((k) => (k instanceof Uint8Array ? `b:${k.length}:${k[0]}` : `${typeof k}:${String(k)}`)));
+  const distinct = distinctSet.size;
+  const sampleSize = Math.min(keys.length, 128);
+  const stride = sampleSize > 0 ? Math.max(1, Math.floor(keys.length / sampleSize)) : 1;
+  const sample = [];
+  for (let i = 0; i < keys.length && sample.length < sampleSize; i += stride) sample.push(keys[i]);
+  const buckets = [];
+  const bucketCount = Math.min(16, Math.max(1, Math.floor(Math.sqrt(sample.length || 1))));
+  for (let b = 0; b < bucketCount; b += 1) {
+    const lo = sample[Math.floor((b * sample.length) / bucketCount)];
+    const hi = sample[Math.min(sample.length - 1, Math.floor(((b + 1) * sample.length) / bucketCount) - 1)];
+    buckets.push({ lo, hi, count: Math.ceil(entries.length / bucketCount) });
+  }
+  return {
+    entries: entries.length, distinct,
+    avgPerKey: distinct > 0 ? entries.length / distinct : 0,
+    sample, buckets, unique: ix.unique,
+  };
+}
+
+/**
+ * Estimate matched entries from real statistics (sample density), instead of
+ * the key-rank guess. Falls back to null when no stats exist.
+ */
+function estimateMatchedFromStats(hist, constraints, ix, stats) {
+  if (!hist || hist.entries === 0) return null;
+  const cmp = comparatorFor(ix.collations && ix.collations[0]).compare;
+  const hasEq = constraints.eq !== undefined && constraints.eq !== null;
+  const hasRange = ['gte', 'gt', 'lt', 'lte'].some((k) => constraints[k] !== undefined && constraints[k] !== null);
+  const hasPrefix = constraints.prefix !== undefined && constraints.prefix !== null;
+  const scale = (hits) => (hits === 0 ? 0 : Math.max(1, Math.round((hits * hist.entries) / hist.sample.length)));
+  if (hasEq) {
+    if (hist.unique) return 1;
+    const hits = hist.sample.filter((k) => cmp(k, constraints.eq) === 0).length;
+    return Math.max(1, scale(hits) || Math.round(hist.avgPerKey));
+  }
+  if (hasRange || hasPrefix) {
+    let lo; let hi;
+    if (hasRange) {
+      if (constraints.gte !== undefined) lo = constraints.gte;
+      if (constraints.gt !== undefined) lo = constraints.gt;
+      if (constraints.lt !== undefined) hi = constraints.lt;
+      if (constraints.lte !== undefined) hi = constraints.lte;
+    } else {
+      lo = comparatorFor(ix.collations && ix.collations[0]).fold(constraints.prefix);
+      hi = prefixUpperBound(comparatorFor(ix.collations && ix.collations[0]).fold(constraints.prefix));
+    }
+    const hits = hist.sample.filter((k) => {
+      if (lo !== undefined && cmp(k, lo) < 0) return false;
+      if (hi !== undefined && cmp(k, hi) >= 0) return false;
+      return true;
+    }).length;
+    return Math.max(1, scale(hits));
+  }
+  return hist.entries;
+}
+
 /** Normalise a key to a 0..1 rank for a rough range selectivity estimate. */
 function keyRank(v) {
   if (typeof v === 'number') return Number.isFinite(v) ? Math.max(0, Math.min(1, Math.log10(Math.abs(v) + 1) / 12)) : 0.5;
@@ -664,6 +730,7 @@ export function openDatabase(bytes) {
     return { ...e, table: e.tableName, columns, orders, collations, unique, where, auto, parseError, rootPage: e.rootPage };
   });
   const indexesFor = (tableName) => indexEntries.filter((x) => x.table === tableName);
+  let statsCache = null; // built by analyze(); in-memory only
   const find = (tableName) => {
     const t = tables.find((x) => x.name === tableName);
     if (!t) throw new SqliteFormatError(`no such table: ${tableName}`);
@@ -754,6 +821,36 @@ export function openDatabase(bytes) {
       return entries;
     },
     /**
+     * Build statistics from the real page structure (a full scan): per table
+     * row count, per index entry count, distinct leading keys, average rows
+     * per distinct key, and a bounded deterministic key sample (equi-depth
+     * histogram). Stored in memory only; no ANALYZE persistence.
+     */
+    analyze() {
+      const out = { tables: {}, indexes: {}, builtAt: 'in-memory' };
+      for (const t of tables) {
+        if (t.virtual) continue;
+        try {
+          const ts = tableStats(bytes, header, t.rootPage);
+          out.tables[t.name] = { rows: ts.entries, pages: ts.pages, height: ts.height };
+        } catch { /* unreadable table */ }
+      }
+      for (const ix of indexEntries) {
+        if (!ix.columns || !ix.columns.length || !ix.rootPage || ix.where) continue;
+        try {
+          const st = indexStats(bytes, header, ix.rootPage);
+          const hist = analyzeIndex(bytes, header, ix);
+          out.indexes[ix.name] = { table: ix.table, entries: hist.entries, distinct: hist.distinct, avgPerKey: hist.avgPerKey, height: st.height, entriesPerLeaf: st.entriesPerLeaf, buckets: hist.buckets, sample: hist.sample, unique: hist.unique };
+        } catch { /* unreadable index */ }
+      }
+      statsCache = out;
+      return out;
+    },
+    /** Statistics built by analyze(), or null if analyze() has not been called. */
+    stats() {
+      return statsCache;
+    },
+    /**
      * Rank the access paths for a table given the same constraint object seek()
      * takes ({ eq, gte, gt, lt, lte, prefix } on the leading column).
      * Uses a cost model: per-index entry count + B-tree height + entries per
@@ -778,11 +875,13 @@ export function openDatabase(bytes) {
           const got = this.seek(ix.name, constraints);
           if (got.length === 0) continue; // this index cannot serve the bounds
           const stats = indexStats(bytes, header, ix.rootPage);
-          const estMatched = estimateMatched(stats, constraints, ix);
+          const hist = statsCache && statsCache.indexes[ix.name] ? statsCache.indexes[ix.name] : null;
+          const fromStats = hist ? estimateMatchedFromStats(hist, constraints, ix, stats) : null;
+          const estMatched = fromStats !== null ? fromStats : estimateMatched(stats, constraints, ix);
           const estimatedPagesRead = (stats.height - 1) + Math.max(1, Math.ceil(estMatched / stats.entriesPerLeaf));
           cands.push({
             kind: 'index', name: ix.name, columns: ix.columns.slice(),
-            estimatedPagesRead, estimatedMatched: estMatched,
+            estimatedPagesRead, estimatedMatched: estMatched, estimateSource: fromStats !== null ? 'stats' : 'key-rank',
             measuredPagesRead: got.pagesRead, matched: got.length,
             stats: { entries: stats.entries, height: stats.height, entriesPerLeaf: stats.entriesPerLeaf },
           });

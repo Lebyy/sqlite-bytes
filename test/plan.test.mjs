@@ -166,3 +166,70 @@ test('cost model: { measured: true } sorts by the measured descent', () => {
   // every candidate carries both numbers
   for (const c of est) assert.ok('estimatedPagesRead' in c && 'measuredPagesRead' in c);
 });
+
+test('analyze(): builds in-memory stats from the real page structure', () => {
+  const db = openDatabase(load('collation.db'));
+  assert.equal(db.stats(), null); // nothing until analyze()
+  const st = db.analyze();
+  assert.deepEqual(Object.keys(st.tables).sort(), ['words']);
+  assert.equal(st.tables.words.rows, 408);
+  assert.ok(st.tables.words.height >= 1);
+  const ix = st.indexes.idx_words_bin;
+  assert.equal(ix.entries, 408);
+  assert.equal(ix.distinct, 408); // all leading keys distinct
+  assert.equal(ix.avgPerKey, 1);
+  assert.ok(ix.buckets.length >= 1 && ix.buckets.length <= 16);
+  assert.ok(ix.sample.length <= 128 && ix.sample.length > 0);
+  // deterministic: a second analyze gives the same sample and buckets
+  const again = db.analyze();
+  assert.deepEqual(again.indexes.idx_words_bin.sample, ix.sample);
+  assert.deepEqual(again.indexes.idx_words_bin.buckets, ix.buckets);
+  assert.equal(db.stats().tables.words.rows, 408);
+});
+
+test('analyze(): distinct/avgPerKey count duplicates; partial indexes are skipped', () => {
+  const db = openDatabase(load('bytecut.db'));
+  const st = db.analyze();
+  const rtrim = st.indexes.idx_r_w;
+  // 300 rows "row NNN   " + "row 001" -> under RTRIM the sample sees trailing spaces;
+  // raw distinct keys are all distinct (the index stores the raw text)
+  assert.equal(rtrim.entries, 301);
+  assert.ok(rtrim.avgPerKey >= 1);
+  const idx = openDatabase(load('indexes.db'));
+  const st2 = idx.analyze();
+  assert.ok(!st2.indexes.idx_partial, 'partial index has no stats (skipped like in plan)');
+  assert.equal(st2.indexes.idx_items_name.entries, 4);
+  assert.equal(st2.indexes.idx_items_sku.distinct, 4);
+});
+
+test('plan(): statistics improve estimatedMatched over the key-rank guess', () => {
+  const db = openDatabase(load('collation.db'));
+  const before = db.plan('words', { eq: 'APPLE' }).find((c) => c.name === 'idx_words_nocase');
+  assert.equal(before.estimateSource, 'key-rank');
+  assert.equal(before.estimatedMatched, 204); // the recorded overestimate
+  db.analyze();
+  const after = db.plan('words', { eq: 'APPLE' }).find((c) => c.name === 'idx_words_nocase');
+  assert.equal(after.estimateSource, 'stats');
+  assert.ok(after.estimatedMatched < before.estimatedMatched, `stats estimate ${after.estimatedMatched} vs key-rank ${before.estimatedMatched}`);
+  assert.ok(after.estimatedMatched >= 1);
+  // measured descent is still the cross-check
+  assert.equal(after.measuredPagesRead, 3);
+  assert.equal(after.matched, 2);
+});
+
+test('plan(): range and prefix estimates use the sample, and stats still do not tune away disagreements', () => {
+  const db = openDatabase(load('seek.db'));
+  const noStats = db.plan('events', { prefix: 'event-01' }).find((c) => c.name === 'idx_events_name');
+  assert.equal(noStats.estimateSource, 'key-rank');
+  db.analyze();
+  const withStats = db.plan('events', { prefix: 'event-01' }).find((c) => c.name === 'idx_events_name');
+  assert.equal(withStats.estimateSource, 'stats');
+  assert.ok(withStats.estimatedMatched >= 1);
+  // full-scan constraint (no bounds) is not planned; eq uses the sample density
+  const eq = db.plan('events', { eq: 'event-0100' }).find((c) => c.name === 'idx_events_name');
+  assert.equal(eq.estimateSource, 'stats');
+  assert.ok(eq.estimatedMatched <= 4, `eq estimate ${eq.estimatedMatched}`);
+  // measured sorting still available
+  const meas = db.plan('events', { prefix: 'event-01' }, { measured: true });
+  for (let i = 1; i < meas.length; i += 1) assert.ok(meas[i - 1].measuredPagesRead <= meas[i].measuredPagesRead);
+});
