@@ -886,7 +886,7 @@ export function openDatabase(bytes) {
       for (const [tbl, idx, stat] of rows) {
         if (typeof idx !== 'string' || typeof stat !== 'string') continue;
         const parts = stat.trim().split(/\s+/).map(Number);
-        map.set(idx, { tbl, stat, rows: parts[0] || 0, avgPerKey: parts[1] || 0, raw: parts });
+        map.set(idx, { tbl, stat, rows: parts[0] || 0, avgPerKey: parts[1] || 0, prefixAvgs: parts.slice(1), raw: parts });
       }
       stat1Cache = map;
       return map;
@@ -968,7 +968,23 @@ export function openDatabase(bytes) {
           const eqCols = Array.isArray(constraints.eq) ? constraints.eq.length : 1;
           const eqIsArray = Array.isArray(constraints.eq);
           let estMatched; let source;
-          if (hasEqOnly && eqIsArray && hist && hist.prefixDistinct && hist.prefixDistinct[eqCols - 1] > 0) {
+          // sqlite_stat1 stores cumulative averages per prefix: stat = rows avg1 avg2 ...
+          // For an eq prefix of k columns, avg_k is the average rows per distinct
+          // k-prefix — use it when the database has stat1 (more accurate than a
+          // key-rank guess, and it is the persisted ANALYZE result).
+          const stat1Prefix = stat1 && eqIsArray ? stat1.prefixAvgs[eqCols - 1] : undefined;
+          if (stat1Prefix !== undefined && stat1Prefix > 0 && eqIsArray) {
+            const base = stat1Prefix;
+            if (hasEqOnly) { estMatched = Math.max(1, Math.round(base)); source = 'sqlite_stat1'; }
+            else {
+              const lo = constraints.gte ?? constraints.gt;
+              const hi = constraints.lt ?? constraints.lte;
+              let frac = 0.5;
+              if (lo !== undefined && hi !== undefined) frac = Math.min(1, Math.max(0.01, Math.abs(keyRank(hi) - keyRank(lo))));
+              else if (lo !== undefined || hi !== undefined) frac = 0.25;
+              estMatched = Math.max(1, Math.round(base * frac)); source = 'sqlite_stat1';
+            }
+          } else if (hasEqOnly && eqIsArray && hist && hist.prefixDistinct && hist.prefixDistinct[eqCols - 1] > 0) {
             estMatched = Math.max(1, Math.round(stats.entries / hist.prefixDistinct[eqCols - 1]));
             source = 'stats';
           } else if (!hasEqOnly && !eqIsArray && constraints.col2) {

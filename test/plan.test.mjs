@@ -430,3 +430,35 @@ test('composite: sqlite3 EQP agreement on the composite fixture; disagreements r
   }
   assert.deepEqual(disagreements, []);
 });
+
+test('stat1 composite: prefix averages drive estimatedMatched for eq arrays (no key-rank multiplication)', () => {
+  const db = openDatabase(load('comp.db'));
+  const s1 = db.readSqliteStat1();
+  assert.equal(s1.get('idx_m_ab').avgPerKey, 90);
+  assert.deepEqual(s1.get('idx_m_ab').prefixAvgs, [90, 6]); // rows/prefix1, rows/prefix2
+  const one = db.plan('m', { eq: ['g3'] }).find((c) => c.name === 'idx_m_ab');
+  assert.equal(one.estimateSource, 'sqlite_stat1');
+  assert.equal(one.estimatedMatched, 90);
+  assert.equal(one.matched, 90);
+  const two = db.plan('m', { eq: ['g3', 'k023'] }).find((c) => c.name === 'idx_m_ab');
+  assert.equal(two.estimateSource, 'sqlite_stat1');
+  assert.equal(two.estimatedMatched, 6);
+  assert.equal(two.matched, 6);
+  // eq prefix + range: stat1 prefix average × the recorded key-rank range fraction
+  const rng = db.plan('m', { eq: ['g3'], gte: 'k020', lt: 'k030' }).find((c) => c.name === 'idx_m_ab');
+  assert.equal(rng.estimateSource, 'sqlite_stat1');
+  assert.equal(rng.matched, 6);
+  assert.equal(rng.estimatedMatched, 1); // 90 × tiny key-rank fraction (recorded skew, not tuned)
+});
+
+test('stat1 composite: without stat1 the sample-prefixDistinct path is still used', () => {
+  const db = openDatabase(load('comp.db'));
+  db.analyze(); // sample stats, no readSqliteStat1() call
+  const one = db.plan('m', { eq: ['g3'] }).find((c) => c.name === 'idx_m_ab');
+  assert.equal(one.estimateSource, 'stats');
+  assert.equal(one.estimatedMatched, 90);
+  // the standing skew cases are recorded, not tuned
+  const rng = db.plan('m', { eq: ['g3'], gte: 'k020', lt: 'k030' }).find((c) => c.name === 'idx_m_ab');
+  assert.equal(rng.estimatedMatched, 1);
+  assert.equal(rng.matched, 6);
+});
