@@ -101,12 +101,12 @@ function readPayload(bytes, header, pageStart, dataStart, local, total) {
 }
 
 /** Decode only the first two values of a record (cheap: header + 2 fields). */
-function decodeFirstTwo(payload) {
+function decodeFirstN(payload, n = 2) {
   let pos = 0;
   const [headerSize, p1] = readVarint(payload, pos);
   pos = p1;
   const serials = [];
-  while (pos < Number(headerSize) && serials.length < 2) {
+  while (pos < Number(headerSize) && serials.length < n) {
     const [sv, np] = readVarint(payload, pos);
     serials.push(Number(sv)); pos = np;
   }
@@ -465,7 +465,7 @@ function compareEntry(entry, key, orders, collations) {
  * subtrees whose largest key is below `lower` are skipped entirely.
  * Returns { entries, pagesRead }.
  */
-function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperExclusive = true, collations = null, col2Upper = null) {
+function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperExclusive = true, collations = null, col2Upper = null, col3Upper = null) {
   const out = [];
   let pagesRead = 0;
   let stop = false;
@@ -474,6 +474,8 @@ function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperE
   let skipped = 0;
   let prevLead;
   let prevLeadSeen = false;
+  let prevKey2; // [col0, col1] of the previous entry, for the col3 group
+  let prevKey2Seen = false;
   const leafEntries = (pg, pageStart, cells) => {
     for (const ptr of cells) {
       const [total, p] = readVarint(pg, ptr);
@@ -483,15 +485,26 @@ function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperE
       // ordered by b, so once b passes col2's upper bound the rest of the group
       // is skipped using a partial decode (first two fields only). When the
       // leading value changes the b order restarts, so decoding resumes.
-      if (col2Upper !== null) {
-        const first = decodeFirstTwo(payload);
-        if (first.length >= 2) {
+      if (col2Upper !== null || col3Upper !== null) {
+        const first = decodeFirstN(payload, col3Upper !== null ? 3 : 2);
+        if (col2Upper !== null && first.length >= 2) {
           const sameLead = prevLeadSeen && compareEntry([first[0]], [prevLead], [orders[0] ?? 1], [collations && collations[0]]) === 0;
           if (sameLead) {
             const c = compareEntry([first[1]], [col2Upper.value], [col2Upper.order ?? 1], [col2Upper.collation ?? 'BINARY']);
             if (c > 0 || (c === 0 && !col2Upper.inclusive)) { skipped += 1; continue; }
           }
           prevLead = first[0]; prevLeadSeen = true;
+        }
+        // col3: within a fixed (col0, col1) pair the entries are ordered by
+        // col2, so once col2 passes col3's upper bound the rest of that pair
+        // group can be skipped (the col2 order restarts when col1 changes).
+        if (col3Upper !== null && first.length >= 3) {
+          const samePair = prevKey2Seen && first[0] === prevKey2[0] && first[1] === prevKey2[1];
+          if (samePair) {
+            const c = compareEntry([first[2]], [col3Upper.value], [col3Upper.order ?? 1], [col3Upper.collation ?? 'BINARY']);
+            if (c > 0 || (c === 0 && !col3Upper.inclusive)) { skipped += 1; continue; }
+          }
+          prevKey2 = [first[0], first[1]]; prevKey2Seen = true;
         }
       }
       const entry = decodeRecord(payload);
@@ -974,13 +987,29 @@ export function openDatabase(bytes) {
           && (col2.gte !== undefined || col2.gt !== undefined)) {
         scanLower = [lower, col2.gte ?? col2.gt];
       }
+      let col3Upper = null;
+      let col3Lower = null;
+      if (col3 && col3 !== null && ix.columns.length >= 3) {
+        const o3 = { order: orders[2] ?? 1, collation: collations[2] ?? 'BINARY' };
+        if (col3.lt !== undefined) col3Upper = { value: col3.lt, inclusive: false, ...o3 };
+        else if (col3.lte !== undefined) col3Upper = { value: col3.lte, inclusive: true, ...o3 };
+        if (col3.gte !== undefined) col3Lower = { value: col3.gte, inclusive: true, ...o3 };
+        else if (col3.gt !== undefined) col3Lower = { value: col3.gt, inclusive: false, ...o3 };
+      }
+      // col3 lower into the descent: when the leading column is an eq array
+      // (col0 fixed) and col1 has a bound, the scan can start at
+      // [col0, col1Lower, col3Lower] instead of the first col2 of that col1.
+      if (col3Lower && eqArr && eqArr.length >= 1 && scanLower !== undefined) {
+        const base = Array.isArray(scanLower) ? scanLower.slice() : [scanLower];
+        if (base.length >= 2) scanLower = [...base.slice(0, 2), col3Lower.value];
+      }
       let col2Upper = null;
       if (col2 && col2 !== null && ix.columns.length >= 2) {
         if (col2.lt !== undefined) col2Upper = { value: col2.lt, inclusive: false, order: orders[1] ?? 1, collation: collations[1] ?? 'BINARY' };
         else if (col2.lte !== undefined) col2Upper = { value: col2.lte, inclusive: true, order: orders[1] ?? 1, collation: collations[1] ?? 'BINARY' };
       }
       const inclusiveUpper = lte !== undefined && lte !== null;
-      const scan = scanIndex(bytes, header, ix.rootPage, scanLower, upper, prefix ?? null, orders, !inclusiveUpper, collations, col2Upper);
+      const scan = scanIndex(bytes, header, ix.rootPage, scanLower, upper, prefix ?? null, orders, !inclusiveUpper, collations, col2Upper, col3Upper);
       let entries = scan.entries;
       // gt excludes the bound itself; eq keeps only exact leading-column matches
       if (gt !== undefined && gt !== null) {

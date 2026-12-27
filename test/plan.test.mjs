@@ -582,3 +582,27 @@ test('three-column: eq col0 + range col1 + col3 bound, histogram chain, sqlite3 
   // an index with fewer than 3 columns rejects col3
   assert.throws(() => db.seek('idx_t_abc', { eq: ['g2'], col3: { gte: 'v05' } }).length && (() => { const db2 = openDatabase(load('comp.db')); db2.seek('idx_m_ab', { eq: ['g3'], col3: { gte: 'k020' } }); })(), /no third column|no such index/);
 });
+
+test('col3 descent: the col3 lower bound and per-group upper stop skip entries, same golden rows', () => {
+  const db = openDatabase(load('comp3.db'));
+  db.analyze();
+  const cons = { eq: ['g2'], gte: 'k010', lt: 'k030', col3: { gte: 'v05', lt: 'v20' } };
+  const withCol3 = db.seek('idx_t_abc', cons);
+  const noCol3 = db.seek('idx_t_abc', { eq: ['g2'], gte: 'k010', lt: 'k030' });
+  assert.equal(withCol3.length, 20);
+  assert.equal(noCol3.length, 60);
+  assert.equal(noCol3.visited, 69);
+  // the descent starts at [g2, k010, v05] and stops each (g2, k) group at v20
+  assert.equal(withCol3.visited, 32);
+  assert.equal(withCol3.skipped, 37);
+  assert.ok(withCol3.visited < noCol3.visited);
+  assert.equal(withCol3.pagesRead, 2);
+  // rows still identical to the sqlite3 golden
+  const gold = live('comp3.db', "select a,b,c from t indexed by idx_t_abc where a='g2' and b>='k010' and b<'k030' and c>='v05' and c<'v20'") ?? golden('comp3.golden.json');
+  assert.deepEqual(withCol3.map((r) => [r[0], r[1], r[2]]), gold.map((r) => [r.a, r.b, r.c]));
+  // estimate unchanged: stats, 31 vs 20 real (recorded, not tuned)
+  const p = db.plan('t', cons)[0];
+  assert.equal(p.estimateSource, 'stats');
+  assert.equal(p.estimatedMatched, 31);
+  assert.equal(p.matched, 20);
+});
