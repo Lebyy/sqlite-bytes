@@ -473,11 +473,11 @@ test('composite: col2 lower bound is part of the descent (fewer entries visited,
   // match are skipped: visited includes the entries the scan returned +
   // filtered, not the leading range's earlier b's
   assert.ok(withCol2.visited < full.visited, `visited ${withCol2.visited} vs ${full.visited}`);
-  assert.equal(full.visited, 180);
-  // the col2 upper bound is still a filter (b resets for the next leading
-  // value), so visited only drops by the leading-column entries before the
-  // col2 lower bound — recorded honestly
-  assert.equal(withCol2.visited, 168);
+  assert.equal(full.visited, 450); // 180 rows, but the scan decodes all 450 entries in g3..g4 groups
+  // col2 upper stops each leading group once b >= k030, so the scan decodes
+  // only the in-range entries: visited 32, skipped 144 (recorded honestly)
+  assert.equal(withCol2.visited, 32);
+  assert.equal(withCol2.skipped, 144);
   assert.ok(withCol2.pagesRead < full.pagesRead, `pages ${withCol2.pagesRead} vs ${full.pagesRead}`);
   // identical rows to the golden (same as slice 19)
   const gold = live('comp.db', "select a,b,c from m indexed by idx_m_ab where a>='g3' and a<'g5' and b>='k020' and b<'k030'") ?? golden('comp2-range.golden.json');
@@ -487,4 +487,22 @@ test('composite: col2 lower bound is part of the descent (fewer entries visited,
   assert.ok(gt.every((r) => r[1] > 'k020' && r[1] < 'k030'));
   assert.equal(gt.length, withCol2.length); // no rows have b == 'k020' in this fixture
   assert.ok(db.seek('idx_m_ab', { gte: 'g3', lt: 'g5', col2: { prefix: 'k02' } }).every((r) => r[1].startsWith('k02')));
+});
+
+test('col2 upper: per-leading-group early stop skips entries, matches sqlite3 golden', () => {
+  const db = openDatabase(load('comp.db'));
+  // a>='g3' and a<'g5' and b<'k030'
+  const got = db.seek('idx_m_ab', { gte: 'g3', lt: 'g5', col2: { lt: 'k030' } });
+  const gold = live('comp.db', "select a,b,c from m indexed by idx_m_ab where a>='g3' and a<'g5' and b<'k030'") ?? golden('comp2-upper.golden.json');
+  assert.equal(got.length, 36);
+  assert.deepEqual(got.map((r) => [r[0], r[1], r[2]]), gold.map((r) => [r.a, r.b, r.c]));
+  assert.equal(got.skipped, 360); // entries past b >= 'k030' in each leading group
+  assert.equal(got.visited, 90); // decoded entries, vs 450 without the stop
+  // lte is inclusive at the boundary
+  const inc = db.seek('idx_m_ab', { gte: 'g3', lt: 'g5', col2: { lte: 'k023' } });
+  assert.ok(inc.every((r) => r[1] <= 'k023'));
+  assert.ok(inc.length >= got.length - 24);
+  // eq-prefix + col2 upper still works (no descent lower pair needed)
+  const eqp = db.seek('idx_m_ab', { eq: ['g3'], col2: { lt: 'k030' } });
+  assert.ok(eqp.every((r) => r[0] === 'g3' && r[1] < 'k030'));
 });

@@ -100,6 +100,34 @@ function readPayload(bytes, header, pageStart, dataStart, local, total) {
   return out;
 }
 
+/** Decode only the first two values of a record (cheap: header + 2 fields). */
+function decodeFirstTwo(payload) {
+  let pos = 0;
+  const [headerSize, p1] = readVarint(payload, pos);
+  pos = p1;
+  const serials = [];
+  while (pos < Number(headerSize) && serials.length < 2) {
+    const [sv, np] = readVarint(payload, pos);
+    serials.push(Number(sv)); pos = np;
+  }
+  let dataPos = Number(headerSize);
+  const vals = [];
+  for (const sv of serials) {
+    if (sv === 0) { vals.push(null); continue; }
+    if (sv >= 1 && sv <= 6) {
+      const sizes = [0, 1, 2, 3, 4, 6, 8]; const n = sizes[sv];
+      let v = 0n;
+      for (let i = 0; i < n; i += 1) v = (v << 8n) | BigInt(payload[dataPos + i]);
+      vals.push(Number(BigInt.asIntN(n * 8, v))); dataPos += n;
+    } else if (sv === 7) { vals.push(new DataView(payload.buffer, payload.byteOffset + dataPos, 8).getFloat64(0, false)); dataPos += 8; }
+    else if (sv === 8) vals.push(0);
+    else if (sv === 9) vals.push(1);
+    else if (sv >= 12) { const n = Math.floor((sv - 12) / 2); vals.push(new TextDecoder('utf-8').decode(payload.subarray(dataPos, dataPos + n))); dataPos += n; }
+    else break;
+  }
+  return vals;
+}
+
 /** Decode a record (serial types + values) from a payload buffer. */
 export function decodeRecord(payload) {
   let pos = 0;
@@ -402,16 +430,37 @@ function compareEntry(entry, key, orders, collations) {
  * subtrees whose largest key is below `lower` are skipped entirely.
  * Returns { entries, pagesRead }.
  */
-function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperExclusive = true, collations = null) {
+function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperExclusive = true, collations = null, col2Upper = null) {
   const out = [];
   let pagesRead = 0;
   let stop = false;
 
+  let visited = 0;
+  let skipped = 0;
+  let prevLead;
+  let prevLeadSeen = false;
   const leafEntries = (pg, pageStart, cells) => {
     for (const ptr of cells) {
       const [total, p] = readVarint(pg, ptr);
       const local = localSize(header, Number(total), true);
-      const entry = decodeRecord(readPayload(bytes, header, pageStart, p, local, Number(total)));
+      const payload = readPayload(bytes, header, pageStart, p, local, Number(total));
+      // per-leading-group early stop: within one leading value entries are
+      // ordered by b, so once b passes col2's upper bound the rest of the group
+      // is skipped using a partial decode (first two fields only). When the
+      // leading value changes the b order restarts, so decoding resumes.
+      if (col2Upper !== null) {
+        const first = decodeFirstTwo(payload);
+        if (first.length >= 2) {
+          const sameLead = prevLeadSeen && compareEntry([first[0]], [prevLead], [orders[0] ?? 1], [collations && collations[0]]) === 0;
+          if (sameLead) {
+            const c = compareEntry([first[1]], [col2Upper.value], [col2Upper.order ?? 1], [col2Upper.collation ?? 'BINARY']);
+            if (c > 0 || (c === 0 && !col2Upper.inclusive)) { skipped += 1; continue; }
+          }
+          prevLead = first[0]; prevLeadSeen = true;
+        }
+      }
+      const entry = decodeRecord(payload);
+      visited += 1;
       if (lower !== undefined && compareEntry(entry, lower, orders, collations) < 0) continue;
       if (upper !== undefined) {
         const c = compareEntry(entry, upper, orders, collations);
@@ -463,7 +512,7 @@ function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperE
     }
   };
   visit(rootPage);
-  return { entries: out, pagesRead };
+  return { entries: out, pagesRead, visited, skipped };
 }
 
 /**
@@ -849,8 +898,13 @@ export function openDatabase(bytes) {
           && (col2.gte !== undefined || col2.gt !== undefined)) {
         scanLower = [lower, col2.gte ?? col2.gt];
       }
+      let col2Upper = null;
+      if (col2 && col2 !== null && ix.columns.length >= 2) {
+        if (col2.lt !== undefined) col2Upper = { value: col2.lt, inclusive: false, order: orders[1] ?? 1, collation: collations[1] ?? 'BINARY' };
+        else if (col2.lte !== undefined) col2Upper = { value: col2.lte, inclusive: true, order: orders[1] ?? 1, collation: collations[1] ?? 'BINARY' };
+      }
       const inclusiveUpper = lte !== undefined && lte !== null;
-      const scan = scanIndex(bytes, header, ix.rootPage, scanLower, upper, prefix ?? null, orders, !inclusiveUpper, collations);
+      const scan = scanIndex(bytes, header, ix.rootPage, scanLower, upper, prefix ?? null, orders, !inclusiveUpper, collations, col2Upper);
       let entries = scan.entries;
       // gt excludes the bound itself; eq keeps only exact leading-column matches
       if (gt !== undefined && gt !== null) {
@@ -879,7 +933,8 @@ export function openDatabase(bytes) {
         });
       }
       Object.defineProperty(entries, 'pagesRead', { value: scan.pagesRead, enumerable: false });
-      Object.defineProperty(entries, 'visited', { value: scan.entries.length, enumerable: false });
+      Object.defineProperty(entries, 'visited', { value: scan.visited, enumerable: false });
+      Object.defineProperty(entries, 'skipped', { value: scan.skipped, enumerable: false });
       return entries;
     },
     /**
