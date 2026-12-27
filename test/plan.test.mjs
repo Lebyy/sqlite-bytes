@@ -349,13 +349,13 @@ test('composite: eq on the leading column + range on the next (seek and plan)', 
   assert.deepEqual(eq.map((r) => [r[0], r[1], r[2]]), goldEq.map((r) => [r.a, r.b, r.c]));
   // plan: source stats; for eq-array + range the estimate is
   // entries/distinct(prefix k) × a key-rank range fraction — recorded, not
-  // tuned: it underestimates here (est 1 vs 6 real matches) because the range
-  // fraction on the next column is a guess.
+  // recorded: the tuple-sample estimate is 7 vs 6 real matches (was 1 with the
+  // key-rank fraction); still not tuned.
   const p = db.plan('m', { eq: ['g3'], gte: 'k020', lt: 'k030' }).find((c) => c.name === 'idx_m_ab');
   assert.equal(p.estimateSource, 'stats');
   assert.equal(p.matched, 6);
   assert.equal(p.measuredPagesRead, 2);
-  assert.equal(p.estimatedMatched, 1);
+  assert.equal(p.estimatedMatched, 7);
   assert.ok(p.estimatedPagesRead >= 1);
   // eq only: entries / distinct(a)
   const eqPlan = db.plan('m', { eq: ['g3'] }).find((c) => c.name === 'idx_m_ab');
@@ -378,7 +378,7 @@ test('composite: range on the LEADING column + a bound on column 2 (col2)', () =
   assert.equal(p.estimateSource, 'stats');
   assert.equal(p.matched, 12);
   assert.equal(p.measuredPagesRead, 2); // col2 lower bound is now in the descent: one leaf page fewer
-  assert.equal(p.estimatedMatched, 1); // coarse: 900 * fraction(g3..g5) * fraction(k020..k030)
+  assert.equal(p.estimatedMatched, 7); // tuple-sample: 7 vs 12 real (was 1 with the key-rank product)
   assert.ok(p.estimatedPagesRead >= 1);
   // an index with no second column is dropped from the plan when col2 is given
   const idx = openDatabase(load('indexes.db'));
@@ -444,11 +444,14 @@ test('stat1 composite: prefix averages drive estimatedMatched for eq arrays (no 
   assert.equal(two.estimateSource, 'sqlite_stat1');
   assert.equal(two.estimatedMatched, 6);
   assert.equal(two.matched, 6);
-  // eq prefix + range: stat1 prefix average × the recorded key-rank range fraction
+  // eq prefix + range: the tuple sample replaces the key-rank fraction
+  // (est 7 vs 6 real; it was 1 before this slice). The tuple sample comes from
+  // analyze(), so build it here.
+  db.analyze();
   const rng = db.plan('m', { eq: ['g3'], gte: 'k020', lt: 'k030' }).find((c) => c.name === 'idx_m_ab');
-  assert.equal(rng.estimateSource, 'sqlite_stat1');
+  assert.equal(rng.estimateSource, 'stats');
   assert.equal(rng.matched, 6);
-  assert.equal(rng.estimatedMatched, 1); // 90 × tiny key-rank fraction (recorded skew, not tuned)
+  assert.equal(rng.estimatedMatched, 7);
 });
 
 test('stat1 composite: without stat1 the sample-prefixDistinct path is still used', () => {
@@ -457,9 +460,9 @@ test('stat1 composite: without stat1 the sample-prefixDistinct path is still use
   const one = db.plan('m', { eq: ['g3'] }).find((c) => c.name === 'idx_m_ab');
   assert.equal(one.estimateSource, 'stats');
   assert.equal(one.estimatedMatched, 90);
-  // the standing skew cases are recorded, not tuned
+  // the recorded skew case is now 7 vs 6 (was 1 vs 6 with the key-rank fraction)
   const rng = db.plan('m', { eq: ['g3'], gte: 'k020', lt: 'k030' }).find((c) => c.name === 'idx_m_ab');
-  assert.equal(rng.estimatedMatched, 1);
+  assert.equal(rng.estimatedMatched, 7);
   assert.equal(rng.matched, 6);
 });
 

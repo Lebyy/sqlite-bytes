@@ -645,6 +645,10 @@ function analyzeIndex(bytes, header, ix) {
   const stride = sampleSize > 0 ? Math.max(1, Math.floor(keys.length / sampleSize)) : 1;
   const sample = [];
   for (let i = 0; i < keys.length && sample.length < sampleSize; i += stride) sample.push(keys[i]);
+  // full leading-tuple sample (first `columns.length` values) so a range on a
+  // non-leading column can be estimated from real data instead of a rank guess
+  const tupleSample = [];
+  for (let i = 0; i < entries.length && tupleSample.length < sampleSize; i += stride) tupleSample.push(entries[i].slice(0, ix.columns.length));
   const buckets = [];
   const bucketCount = Math.min(16, Math.max(1, Math.floor(Math.sqrt(sample.length || 1))));
   for (let b = 0; b < bucketCount; b += 1) {
@@ -655,7 +659,7 @@ function analyzeIndex(bytes, header, ix) {
   return {
     entries: entries.length, distinct,
     avgPerKey: distinct > 0 ? entries.length / distinct : 0,
-    sample, buckets, unique: ix.unique,
+    sample, tupleSample, buckets, unique: ix.unique,
   };
 }
 
@@ -984,7 +988,7 @@ export function openDatabase(bytes) {
             const set = new Set(entriesKeys.map((r) => r.slice(0, k).join('\u0000')));
             prefixDistinct.push(set.size);
           }
-          out.indexes[ix.name] = { table: ix.table, entries: hist.entries, distinct: hist.distinct, avgPerKey: hist.avgPerKey, height: st.height, entriesPerLeaf: st.entriesPerLeaf, buckets: hist.buckets, sample: hist.sample, unique: hist.unique, columns: ix.columns.slice(), prefixDistinct };
+          out.indexes[ix.name] = { table: ix.table, entries: hist.entries, distinct: hist.distinct, avgPerKey: hist.avgPerKey, height: st.height, entriesPerLeaf: st.entriesPerLeaf, buckets: hist.buckets, sample: hist.sample, tupleSample: hist.tupleSample, unique: hist.unique, columns: ix.columns.slice(), prefixDistinct };
         } catch { /* unreadable index */ }
       }
       statsCache = out;
@@ -1039,23 +1043,51 @@ export function openDatabase(bytes) {
           // k-prefix — use it when the database has stat1 (more accurate than a
           // key-rank guess, and it is the persisted ANALYZE result).
           const stat1Prefix = stat1 && eqIsArray ? stat1.prefixAvgs[eqCols - 1] : undefined;
-          if (stat1Prefix !== undefined && stat1Prefix > 0 && eqIsArray) {
-            const base = stat1Prefix;
-            if (hasEqOnly) { estMatched = Math.max(1, Math.round(base)); source = 'sqlite_stat1'; }
-            else {
-              const lo = constraints.gte ?? constraints.gt;
-              const hi = constraints.lt ?? constraints.lte;
-              let frac = 0.5;
-              if (lo !== undefined && hi !== undefined) frac = Math.min(1, Math.max(0.01, Math.abs(keyRank(hi) - keyRank(lo))));
-              else if (lo !== undefined || hi !== undefined) frac = 0.25;
-              estMatched = Math.max(1, Math.round(base * frac)); source = 'sqlite_stat1';
-            }
+          if (stat1Prefix !== undefined && stat1Prefix > 0 && eqIsArray && hasEqOnly) {
+            estMatched = Math.max(1, Math.round(stat1Prefix)); source = 'sqlite_stat1';
           } else if (hasEqOnly && eqIsArray && hist && hist.prefixDistinct && hist.prefixDistinct[eqCols - 1] > 0) {
             estMatched = Math.max(1, Math.round(stats.entries / hist.prefixDistinct[eqCols - 1]));
             source = 'stats';
+          } else if (!hasEqOnly && !eqIsArray && constraints.col2 && hist && hist.tupleSample && hist.tupleSample.length > 0) {
+            // leading-column range × second-column bound: count the sample
+            // tuples that satisfy both bounds and scale to entries (real data,
+            // not a key-rank product)
+            const cmp0 = comparatorFor(ix.collations && ix.collations[0]).compare;
+            const cmp1 = comparatorFor(ix.collations && ix.collations[1]).compare;
+            const leadLo = constraints.gte ?? constraints.gt; const leadHi = constraints.lt ?? constraints.lte;
+            const hits = hist.tupleSample.filter((t) => {
+              if (leadLo !== undefined && cmp0(t[0], leadLo) < 0) return false;
+              if (leadHi !== undefined && cmp0(t[0], leadHi) >= 0) return false;
+              const b = t[1];
+              if (constraints.col2.gte !== undefined && cmp1(b, constraints.col2.gte) < 0) return false;
+              if (constraints.col2.gt !== undefined && cmp1(b, constraints.col2.gt) <= 0) return false;
+              if (constraints.col2.lt !== undefined && cmp1(b, constraints.col2.lt) >= 0) return false;
+              if (constraints.col2.lte !== undefined && cmp1(b, constraints.col2.lte) > 0) return false;
+              if (constraints.col2.prefix !== undefined && !(typeof b === 'string' && b.startsWith(constraints.col2.prefix))) return false;
+              return true;
+            }).length;
+            estMatched = hits === 0 ? 1 : Math.max(1, Math.round((hits * stats.entries) / hist.tupleSample.length));
+            source = 'stats';
+          } else if (!hasEqOnly && eqIsArray && hist && hist.tupleSample && hist.tupleSample.length > 0) {
+            // eq on the leading k columns plus a range/prefix on the next:
+            // count sample tuples matching the eq prefix and the next-column bound
+            const cmpNext = comparatorFor(ix.collations && ix.collations[eqCols]).compare;
+            const cmpEq = comparatorFor(ix.collations && ix.collations[0]).compare;
+            const lo = constraints.gte ?? constraints.gt;
+            const hi = constraints.lt ?? constraints.lte;
+            const hits = hist.tupleSample.filter((t) => {
+              if (cmpEq(t[0], constraints.eq[0]) !== 0) return false;
+              for (let i = 1; i < eqCols; i += 1) if (comparatorFor(ix.collations && ix.collations[i]).compare(t[i], constraints.eq[i]) !== 0) return false;
+              const v = t[eqCols];
+              if (lo !== undefined && cmpNext(v, lo) < 0) return false;
+              if (hi !== undefined && (constraints.lte !== undefined ? cmpNext(v, hi) > 0 : cmpNext(v, hi) >= 0)) return false;
+              if (constraints.prefix !== undefined && !(typeof v === 'string' && v.startsWith(constraints.prefix))) return false;
+              return true;
+            }).length;
+            estMatched = hits === 0 ? 1 : Math.max(1, Math.round((hits * stats.entries) / hist.tupleSample.length));
+            source = 'stats';
           } else if (!hasEqOnly && !eqIsArray && constraints.col2) {
-            // leading-column range × second-column bound: multiply the two
-            // fractions from the key-rank guess (recorded, not tuned)
+            // fallback without a tuple sample: key-rank product
             const lead = leadingFraction(constraints);
             const second = col2Fraction(constraints.col2, ix.orders[1] ?? 1);
             estMatched = Math.max(1, Math.round(stats.entries * lead * second));
