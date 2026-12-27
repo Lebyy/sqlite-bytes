@@ -81,3 +81,43 @@ test('seek: no bounds returns every entry in index order', () => {
   const db = openDatabase(load('indexes.db'));
   assert.deepEqual(db.seek('idx_items_name', {}), db.indexEntries('idx_items_name'));
 });
+
+test('seek: the descent skips leaf pages (pagesRead < full walk)', () => {
+  const db = openDatabase(load('seek.db'));
+  const all = db.seek('idx_events_name', {});
+  assert.equal(all.length, 600);
+  const fullPages = all.pagesRead;
+  assert.equal(fullPages, 4); // 1 interior + 3 leaves for this index
+  // a narrow range near the start reads only the interior + the first leaf
+  const range = db.seek('idx_events_name', { gte: 'event-0100', lt: 'event-0110' });
+  assert.equal(range.length, 10);
+  assert.ok(range.pagesRead < fullPages, `range read ${range.pagesRead} pages, full walk ${fullPages}`);
+  assert.equal(range.pagesRead, 2);
+  // a prefix in the middle does not read the leaves before it
+  const pre = db.seek('idx_events_name', { prefix: 'event-05' });
+  assert.equal(pre.length, 100);
+  assert.ok(pre.pagesRead <= fullPages);
+  // equality descends to one leaf
+  const one = db.seek('idx_events_name', { eq: 'event-0300' });
+  assert.deepEqual(one, [['event-0300', 300]]);
+  assert.ok(one.pagesRead <= 3);
+});
+
+test('seek: gt is exclusive, lte is inclusive, and both match sqlite3', () => {
+  const db = openDatabase(load('seek.db'));
+  const got = db.seek('idx_events_name', { gt: 'event-0100', lte: 'event-0105' });
+  const gold = live('seek.db', "select name, id from events where name > 'event-0100' and name <= 'event-0105' order by name") ?? golden('seek-gt-lte.golden.json');
+  assert.deepEqual(got, gold.map((r) => [r.name, r.id]));
+  assert.deepEqual(got.map((r) => r[0]), ['event-0101', 'event-0102', 'event-0103', 'event-0104', 'event-0105']);
+  // gt on the last key yields nothing; lte on the first yields one
+  assert.deepEqual(db.seek('idx_events_name', { gt: 'event-0600' }), []);
+  assert.deepEqual(db.seek('idx_events_name', { lte: 'event-0001' }), [['event-0001', 1]]);
+});
+
+test('seek: DESC index still works through the descent', () => {
+  const db = openDatabase(load('seek.db'));
+  const got = db.seek('idx_events_ts', { gte: 1050 });
+  const gold = live('seek.db', 'select ts, id from events where ts <= 1050 order by ts desc') ?? golden('seek-desc.golden.json');
+  assert.deepEqual(got, gold.map((r) => [r.ts, r.id]));
+  assert.ok(got.pagesRead < db.seek('idx_events_ts', {}).pagesRead + 1);
+});

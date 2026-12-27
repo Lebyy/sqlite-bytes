@@ -294,6 +294,76 @@ function compareEntry(entry, key, orders) {
   return 0;
 }
 
+/**
+ * Scan an index B-tree from `lower` upward, reading only the pages that can
+ * contain entries in [lower, upper]. Interior pages are searched in order and
+ * subtrees whose largest key is below `lower` are skipped entirely.
+ * Returns { entries, pagesRead }.
+ */
+function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperExclusive = true) {
+  const out = [];
+  let pagesRead = 0;
+  let stop = false;
+
+  const leafEntries = (pg, pageStart, cells) => {
+    for (const ptr of cells) {
+      const [total, p] = readVarint(pg, ptr);
+      const local = localSize(header, Number(total), true);
+      const entry = decodeRecord(readPayload(bytes, header, pageStart, p, local, Number(total)));
+      if (lower !== undefined && compareEntry(entry, lower, orders) < 0) continue;
+      if (upper !== undefined) {
+        const c = compareEntry(entry, upper, orders);
+        if (c > 0 || (c === 0 && upperExclusive)) { stop = true; return; }
+      }
+      if (prefix !== undefined && prefix !== null) {
+        if (!(typeof entry[0] === 'string' && entry[0].startsWith(prefix))) {
+          if (compareEntry(entry, prefix, orders) > 0) { stop = true; return; }
+          continue;
+        }
+      }
+      out.push(entry);
+    }
+  };
+  const visit = (pageNo) => {
+    if (stop) return;
+    const pg = page(bytes, header, pageNo);
+    const pageStart = (pageNo - 1) * header.pageSize;
+    pagesRead += 1;
+    const type = pg[0];
+    const { cells } = btreeCells(pg, 0, header, bytes);
+    if (type === 0x0a) {
+      leafEntries(pg, pageStart, cells);
+    } else if (type === 0x02) {
+      for (const ptr of cells) {
+        const [total, p] = readVarint(pg, ptr + 4);
+        const local = localSize(header, Number(total), true);
+        const key = decodeRecord(readPayload(bytes, header, pageStart, p, local, Number(total)));
+        if (lower !== undefined && compareEntry(key, lower, orders) < 0) continue; // skip whole subtree
+        visit(u32(pg, ptr));
+        if (stop) return;
+        // the interior key is itself an entry (it lives in no leaf)
+        if (lower !== undefined && compareEntry(key, lower, orders) < 0) continue;
+        if (upper !== undefined) {
+          const c = compareEntry(key, upper, orders);
+          if (c > 0 || (c === 0 && upperExclusive)) { stop = true; return; }
+        }
+        if (prefix !== undefined && prefix !== null) {
+          if (!(typeof key[0] === 'string' && key[0].startsWith(prefix))) {
+            if (compareEntry(key, prefix, orders) > 0) { stop = true; return; }
+            continue;
+          }
+        }
+        out.push(key);
+      }
+      visit(u32(pg, 8));
+    } else {
+      throw new SqliteFormatError(`page ${pageNo}: unexpected index page type 0x${type.toString(16)}`);
+    }
+  };
+  visit(rootPage);
+  return { entries: out, pagesRead };
+}
+
 /** Open a database file buffer: { header, tables }. */
 export function openDatabase(bytes) {
   const header = readHeader(bytes);
@@ -386,7 +456,7 @@ export function openDatabase(bytes) {
      *   prefix string prefix of the leading TEXT column
      * Bounds honour the index's declared ASC/DESC order.
      */
-    seek(indexName, { eq, gte, lt, prefix } = {}) {
+    seek(indexName, { eq, gte, gt, lt, lte, prefix } = {}) {
       const ix = indexEntries.find((x) => x.name === indexName);
       if (!ix) throw new SqliteFormatError(`no such index: ${indexName}`);
       if (!ix.rootPage) throw new SqliteFormatError(`index ${indexName} has no root page`);
@@ -396,16 +466,24 @@ export function openDatabase(bytes) {
         if (typeof prefix !== 'string') throw new SqliteFormatError('prefix must be a string');
         if (orders[0] === -1) throw new SqliteFormatError('prefix seek needs an ASC leading column');
       }
-      const all = walkIndex(bytes, header, ix.rootPage);
-      return all.filter((entry) => {
-        if (eq !== undefined && eq !== null && compareEntry(entry, eq, orders) !== 0) return false;
-        if (gte !== undefined && gte !== null && compareEntry(entry, gte, orders) < 0) return false;
-        if (lt !== undefined && lt !== null && compareEntry(entry, lt, orders) >= 0) return false;
-        if (prefix !== undefined && prefix !== null) {
-          if (typeof entry[0] !== 'string' || !entry[0].startsWith(prefix)) return false;
-        }
-        return true;
-      });
+      // The descent starts at the strongest lower bound; equality is a lower
+      // bound plus a filter, so the scan can stop at the upper bound.
+      let lower; let upper;
+      if (gte !== undefined && gte !== null) lower = gte;
+      else if (gt !== undefined && gt !== null) lower = gt;
+      else if (eq !== undefined && eq !== null) lower = eq;
+      else if (prefix !== undefined && prefix !== null) lower = prefix;
+      if (lt !== undefined && lt !== null) upper = lt;
+      else if (lte !== undefined && lte !== null) upper = lte;
+
+      const inclusiveUpper = lte !== undefined && lte !== null;
+      const scan = scanIndex(bytes, header, ix.rootPage, lower, upper, prefix ?? null, orders, !inclusiveUpper);
+      let entries = scan.entries;
+      // gt excludes the bound itself; eq keeps only exact leading-column matches
+      if (gt !== undefined && gt !== null) entries = entries.filter((e) => compareEntry(e, gt, orders) > 0);
+      if (eq !== undefined && eq !== null) entries = entries.filter((e) => compareEntry(e, eq, orders) === 0);
+      Object.defineProperty(entries, 'pagesRead', { value: scan.pagesRead, enumerable: false });
+      return entries;
     },
     /**
      * Secondary indexes of `table` (or all): name, table, root page, columns,
