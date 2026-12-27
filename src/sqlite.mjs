@@ -1,0 +1,254 @@
+// A read-only SQLite database file reader in plain JavaScript.
+// No WebAssembly, no native addon, no dependencies.
+// Spec: https://www.sqlite.org/fileformat2.html
+// Scope: UTF-8 databases, table B-trees (leaf 0x0D, interior 0x05),
+// record decoding, overflow-page chains. See README limits.
+
+const MAGIC = 'SQLite format 3\u0000';
+
+export class SqliteFormatError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'SqliteFormatError';
+  }
+}
+
+/** Decode an SQLite varint at `offset`; returns [value, nextOffset]. */
+export function readVarint(bytes, offset) {
+  let value = 0n;
+  for (let i = 0; i < 8; i += 1) {
+    const b = bytes[offset + i];
+    if (b === undefined) throw new SqliteFormatError(`truncated varint at ${offset}`);
+    value = (value << 7n) | BigInt(b & 0x7f);
+    if ((b & 0x80) === 0) return [value, offset + i + 1];
+  }
+  const last = bytes[offset + 8];
+  if (last === undefined) throw new SqliteFormatError(`truncated varint at ${offset}`);
+  return [(value << 8n) | BigInt(last), offset + 9];
+}
+
+const u16 = (b, o) => (b[o] << 8) | b[o + 1];
+const u32 = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+
+/** Parse the 100-byte database header. */
+export function readHeader(bytes) {
+  if (!(bytes instanceof Uint8Array)) throw new SqliteFormatError('expected a Uint8Array');
+  if (bytes.length < 100) throw new SqliteFormatError('file shorter than the 100-byte header');
+  let magic = '';
+  for (let i = 0; i < 16; i += 1) magic += String.fromCharCode(bytes[i]);
+  if (magic !== MAGIC) throw new SqliteFormatError('not a SQLite database (bad magic)');
+  let pageSize = u16(bytes, 16);
+  if (pageSize === 1) pageSize = 65536;
+  if (pageSize < 512 || (pageSize & (pageSize - 1)) !== 0) throw new SqliteFormatError(`invalid page size ${pageSize}`);
+  const encodingCode = u32(bytes, 56);
+  const encoding = encodingCode === 0 || encodingCode === 1 ? 'utf-8' : encodingCode === 2 ? 'utf-16le' : encodingCode === 3 ? 'utf-16be' : 'unknown';
+  return {
+    pageSize,
+    pageCount: u32(bytes, 28) || Math.floor(bytes.length / pageSize),
+    encoding,
+    writeVersion: bytes[18],
+    readVersion: bytes[19],
+    reservedBytes: bytes[20],
+    textEncoding: encodingCode,
+  };
+}
+
+/** Read page `n` (1-based) as a Uint8Array view. */
+function page(bytes, header, n) {
+  const start = (n - 1) * header.pageSize;
+  const end = start + header.pageSize;
+  if (n < 1 || end > bytes.length) throw new SqliteFormatError(`page ${n} out of range`);
+  return bytes.subarray(start, end);
+}
+
+/** Read the cell pointer array of a B-tree page; returns payload descriptors. */
+function btreeCells(pg, pageOffset, header, bytes) {
+  const type = pg[pageOffset];
+  const cellCount = u16(pg, pageOffset + 3);
+  const ptrBase = pageOffset + (type === 0x05 || type === 0x02 ? 12 : 8);
+  const cells = [];
+  for (let i = 0; i < cellCount; i += 1) {
+    const ptr = u16(pg, ptrBase + i * 2);
+    cells.push(ptr);
+  }
+  return { type, cellCount, cells };
+}
+
+/**
+ * Read a cell payload (which may be split across overflow pages).
+ * `local` bytes are at `dataStart`; `total` is the full payload length.
+ */
+function readPayload(bytes, header, pageStart, dataStart, local, total) {
+  const out = new Uint8Array(total);
+  const first = Math.min(local, total);
+  out.set(bytes.subarray(pageStart + dataStart, pageStart + dataStart + first), 0);
+  let copied = first;
+  let next = local < total ? u32(bytes, pageStart + dataStart + local) : 0;
+  let guard = 0;
+  while (copied < total) {
+    if (next === 0) throw new SqliteFormatError('overflow chain ended early');
+    if (guard++ > header.pageCount + 1) throw new SqliteFormatError('overflow chain too long');
+    const ovStart = (next - 1) * header.pageSize;
+    const usable = header.pageSize - header.reservedBytes - 4;
+    const chunk = Math.min(usable, total - copied);
+    out.set(bytes.subarray(ovStart + 4, ovStart + 4 + chunk), copied);
+    copied += chunk;
+    next = u32(bytes, ovStart);
+  }
+  return out;
+}
+
+/** Decode a record (serial types + values) from a payload buffer. */
+export function decodeRecord(payload) {
+  let pos = 0;
+  const [headerSize, p1] = readVarint(payload, pos);
+  pos = p1;
+  const serials = [];
+  while (pos < Number(headerSize)) {
+    const [s, np] = readVarint(payload, pos);
+    serials.push(Number(s));
+    pos = np;
+  }
+  const values = [];
+  let dataPos = Number(headerSize);
+  for (const s of serials) {
+    if (s === 0) { values.push(null); continue; }
+    if (s >= 1 && s <= 6) {
+      const sizes = [0, 1, 2, 3, 4, 6, 8];
+      const n = sizes[s];
+      // BigInt.asIntN handles sign extension for 1..8 byte two's complement ints
+      let v = 0n;
+      for (let i = 0; i < n; i += 1) v = (v << 8n) | BigInt(payload[dataPos + i]);
+      values.push(Number(BigInt.asIntN(n * 8, v)));
+      dataPos += n;
+    } else if (s === 7) {
+      const dv = new DataView(payload.buffer, payload.byteOffset + dataPos, 8);
+      values.push(dv.getFloat64(0, false));
+      dataPos += 8;
+    } else if (s === 8) {
+      values.push(0);
+    } else if (s === 9) {
+      values.push(1);
+    } else if (s >= 12) {
+      const n = Math.floor((s - 12) / 2);
+      const slice = payload.subarray(dataPos, dataPos + n);
+      if (s % 2 === 0) values.push(slice.slice()); // BLOB
+      else values.push(new TextDecoder('utf-8').decode(slice));
+      dataPos += n;
+    } else {
+      throw new SqliteFormatError(`unsupported serial type ${s}`);
+    }
+  }
+  return values;
+}
+
+const usableSize = (header) => header.pageSize - header.reservedBytes;
+
+/** Local payload size for a table leaf cell per the spec's maxLocal/minLocal rule. */
+function localSize(header, total) {
+  const u = usableSize(header);
+  const maxLocal = u - 35;
+  const minLocal = Math.floor(((u - 12) * 32) / 255) - 23;
+  if (total <= maxLocal) return total;
+  const k = minLocal + ((total - minLocal) % (u - 4));
+  return k <= maxLocal ? k : minLocal;
+}
+
+/** Walk a table B-tree; returns rows as { rowid, values } in rowid order. */
+export function walkTable(bytes, header, rootPage) {
+  const rows = [];
+  const visit = (pageNo) => {
+    const pg = page(bytes, header, pageNo);
+    const pageStart = (pageNo - 1) * header.pageSize;
+    const hdrOffset = pageNo === 1 ? 100 : 0;
+    const type = pg[hdrOffset];
+    const { cells } = btreeCells(pg, hdrOffset, header, bytes);
+    if (type === 0x0d) {
+      for (const ptr of cells) {
+        let p = ptr;
+        const [total, p1] = readVarint(pg, p);
+        p = p1;
+        const [rowid, p2] = readVarint(pg, p);
+        p = p2;
+        const local = localSize(header, Number(total));
+        const payload = readPayload(bytes, header, pageStart, p, local, Number(total));
+        rows.push({ rowid: Number(rowid), values: decodeRecord(payload) });
+      }
+    } else if (type === 0x05) {
+      const interior = [];
+      for (const ptr of cells) {
+        const child = u32(pg, ptr);
+        interior.push(child);
+      }
+      const right = u32(pg, hdrOffset + 8);
+      for (const child of [...interior, right]) visit(child);
+    } else {
+      throw new SqliteFormatError(`page ${pageNo}: unexpected page type 0x${type.toString(16)}`);
+    }
+  };
+  visit(rootPage);
+  return rows;
+}
+
+/**
+ * If a table has an INTEGER PRIMARY KEY column (the rowid alias), return its
+ * 0-based column index; the record stores NULL there and the rowid is the value.
+ */
+export function rowidAliasColumn(sql) {
+  if (typeof sql !== 'string') return -1;
+  const open = sql.indexOf('(');
+  const close = sql.lastIndexOf(')');
+  if (open === -1 || close === -1) return -1;
+  const body = sql.slice(open + 1, close);
+  // split top-level commas
+  const cols = [];
+  let depth = 0; let cur = '';
+  for (const ch of body) {
+    if (ch === '(') depth += 1;
+    if (ch === ')') depth -= 1;
+    if (ch === ',' && depth === 0) { cols.push(cur.trim()); cur = ''; } else cur += ch;
+  }
+  cols.push(cur.trim());
+  for (let i = 0; i < cols.length; i += 1) {
+    const c = cols[i].replace(/\s+/g, ' ').toUpperCase();
+    if (/\bINTEGER\s+PRIMARY\s+KEY\b/.test(c) && !/\bPRIMARY\s+KEY\s*(ASC|DESC)?\s*,/.test('')) return i;
+  }
+  return -1;
+}
+
+/** Read the sqlite_schema table (root page 1). */
+export function readSchema(bytes, header = readHeader(bytes)) {
+  const rows = walkTable(bytes, header, 1);
+  const entries = rows.map(({ values }) => ({
+    type: values[0], name: values[1], tableName: values[2], rootPage: values[3], sql: values[4],
+  }));
+  return entries.filter((e) => e.type === 'table' && typeof e.name === 'string');
+}
+
+/** Open a database file buffer: { header, tables }. */
+export function openDatabase(bytes) {
+  const header = readHeader(bytes);
+  if (header.encoding !== 'utf-8') throw new SqliteFormatError(`unsupported text encoding ${header.encoding}`);
+  const tables = readSchema(bytes, header);
+  return {
+    header,
+    tables,
+    /** Rows of `table` as plain JS values (rowid alias columns filled in). */
+    rows(tableName) {
+      const t = tables.find((x) => x.name === tableName);
+      if (!t) throw new SqliteFormatError(`no such table: ${tableName}`);
+      const alias = rowidAliasColumn(t.sql);
+      return walkTable(bytes, header, t.rootPage).map((r) => {
+        const v = r.values.slice();
+        if (alias !== -1) v[alias] = r.rowid;
+        return v;
+      });
+    },
+    /** Rows as objects keyed by column name (from CREATE TABLE parsing is not done; use PRAGMA-free helper). */
+    rowids(tableName) {
+      const t = tables.find((x) => x.name === tableName);
+      if (!t) throw new SqliteFormatError(`no such table: ${tableName}`);
+      return walkTable(bytes, header, t.rootPage).map((r) => r.rowid);
+    },
+  };
+}
