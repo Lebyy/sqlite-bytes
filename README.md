@@ -29,8 +29,11 @@ Dated evidence (GitHub, read 2026-12-27):
 ## 🖥️ Demo
 
 Open **`demo/index.html`** in a browser (no build, no bundler, no CDN) — drop a `.db`
-file or click **Try the sample**. It lists tables, column names and the first 50 rows;
-it is a table/row browser, not a SQL console.
+file or click **Try the sample**. It lists tables with their record counts, shows the
+selected table's column names as chips, and shows the first 50 rows with a
+"filter (not SQL)" substring box. It is a table/row browser, not a SQL console.
+
+![Screenshot of the sqlite-bytes demo](demo/screenshot.png)
 
 ```sh
 open demo/index.html        # macOS
@@ -106,7 +109,7 @@ the real `sqlite3` 3.54.0 CLI and the tests compare the reader's output against
 - record decoding: all integer widths, NULL, 0/1 serial types
 - `test/columns.test.mjs` — the CREATE TABLE parser: quoted identifiers (`"x"`, `[x]`, backticks, doubled quotes), a comma inside `CHECK(...)`, `DEFAULT 'a,b'` and `DEFAULT (1+2)`, `COLLATE`, `REFERENCES ... ON DELETE SET NULL`, `GENERATED ALWAYS AS (...) STORED`, `WITHOUT ROWID`, table-level `PRIMARY KEY`, `INTEGER PRIMARY KEY DESC` (not an alias), and `SqlParseError` on unparseable SQL
 - `records()` vs `sqlite3 -json`: key names and values match on `shapes.db` (quoted names, comma in CHECK, rowid alias filled from the rowid)
-- `demo/index.html` + `demo/sample.db` — the browser demo and its 12 KB sample (real sqlite3 3.54.0; `books` rowid table + `reading list` WITHOUT ROWID table).
+- `demo/index.html` + `demo/sample.db` + `demo/README.md` — the browser demo, its 16 KB sample (real sqlite3 3.54.0; `books`, `reading list` WITHOUT ROWID, and a 120-row `log` table), a screenshot and how-to-serve.
 - `test/withoutrowid.test.mjs` — WITHOUT ROWID index B-trees: single TEXT PK (404 rows), composite `PRIMARY KEY(a, b)` reordering, interior `0x02` pages in key order, a 6000-char value crossing overflow pages under the index local-payload rule, `rowids()` throwing, and the rowid-table path unchanged
 
 ## 🧱 Scope and limits

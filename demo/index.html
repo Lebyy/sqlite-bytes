@@ -39,6 +39,14 @@
   .limits strong { color: var(--ink); }
   code { color: var(--accent2); }
   .empty { color: var(--dim); padding: 18px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; padding: 0; list-style: none; }
+  .chips li { background: #0d1a2e; border: 1px solid #22385c; border-radius: 999px; padding: 3px 10px; font-size: 12px; color: var(--accent2); }
+  .countline { color: var(--dim); font-size: 12px; margin: 0 0 8px; }
+  .filterbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 12px; }
+  .filterbar label { color: var(--dim); font-size: 13px; }
+  .filterbar input { background: #0d1a2e; color: var(--ink); border: 1px solid #2f4a72; border-radius: 8px; padding: 8px 10px; font: inherit; flex: 1 1 220px; }
+  .filterbar .cap { color: var(--dim); font-size: 12px; }
+  .note { color: var(--dim); font-size: 12px; margin: 8px 0 0; }
 </style>
 </head>
 <body>
@@ -68,7 +76,15 @@
 
     <section class="card" aria-labelledby="rows-heading">
       <h2 id="rows-heading" style="font-size:14px;margin:0 0 10px;color:var(--accent2)">Rows</h2>
+      <p id="countline" class="countline" aria-live="polite"></p>
+      <ul id="chips" class="chips" aria-label="Columns of the selected table"></ul>
+      <div class="filterbar">
+        <label for="filter">filter (not SQL)</label>
+        <input id="filter" type="search" placeholder="substring in any column" autocomplete="off" aria-describedby="filter-note">
+        <span class="cap">first 50 rows</span>
+      </div>
       <div id="rows"><p class="empty">Pick a table to see its first rows.</p></div>
+      <p id="filter-note" class="note">Plain substring match over every column of the loaded rows — not a query language, no SQL, no sorting, no expressions.</p>
     </section>
   </div>
 
@@ -95,6 +111,7 @@ const clearError = () => { errorBox.textContent = ''; errorBox.classList.remove(
 
 let db = null;
 let current = null;
+let filterText = '';
 
 const cell = (v) => {
   const td = document.createElement('td');
@@ -124,18 +141,52 @@ function renderTables() {
   }
 }
 
+const chipsEl = $('chips');
+const countline = $('countline');
+const filterEl = $('filter');
+
+function renderChips(t) {
+  chipsEl.textContent = '';
+  if (!t || !t.columns) return;
+  for (const c of t.columns) {
+    const li = document.createElement('li');
+    li.textContent = c;
+    chipsEl.append(li);
+  }
+}
+
 function renderRows() {
   rowsEl.textContent = '';
   const t = db.tables.find((x) => x.name === current);
-  if (!t) { rowsEl.innerHTML = '<p class="empty">Pick a table to see its first rows.</p>'; return; }
+  if (!t) { rowsEl.innerHTML = '<p class="empty">Pick a table to see its first rows.</p>'; countline.textContent = ''; renderChips(null); return; }
   let rows;
   try {
     rows = db.records(t.name);
   } catch (e) {
     rowsEl.innerHTML = `<p class="empty">Cannot show rows: ${escapeHtml(e.message)}</p>`;
+    countline.textContent = `${t.name}: rows unavailable`;
+    renderChips(t);
     return;
   }
-  const shown = rows.slice(0, MAX_ROWS);
+  renderChips(t);
+  const total = rows.length;
+  const needle = filterText.trim().toLowerCase();
+  const matched = needle
+    ? rows.filter((r) => t.columns.some((c) => {
+        const v = r[c];
+        if (v === null || v === undefined) return false;
+        if (v instanceof Uint8Array) return false;
+        return String(v).toLowerCase().includes(needle);
+      }))
+    : rows;
+  countline.textContent = needle
+    ? `${t.name}: ${matched.length} of ${total} row${total === 1 ? '' : 's'} match “${filterText.trim()}” (client-side substring, not SQL).`
+    : `${t.name}: ${total} row${total === 1 ? '' : 's'}.`;
+  if (matched.length === 0) {
+    rowsEl.innerHTML = `<p class="empty">No rows match “${escapeHtml(filterText.trim())}”.</p>`;
+    return;
+  }
+  const shown = matched.slice(0, MAX_ROWS);
   const wrap = document.createElement('div');
   wrap.className = 'scroll';
   const table = document.createElement('table');
@@ -154,7 +205,9 @@ function renderRows() {
   rowsEl.append(wrap);
   const note = document.createElement('p');
   note.className = 'hint';
-  note.textContent = rows.length > MAX_ROWS ? `Showing first ${MAX_ROWS} of ${rows.length} rows.` : `${rows.length} row${rows.length === 1 ? '' : 's'}.`;
+  note.textContent = matched.length > MAX_ROWS
+    ? `Showing first ${MAX_ROWS} of ${matched.length} row${matched.length === 1 ? '' : 's'} (50-row cap).`
+    : `${matched.length} row${matched.length === 1 ? '' : 's'} shown.`;
   rowsEl.append(note);
 }
 
@@ -168,11 +221,14 @@ function open(bytes, label) {
     db = null; current = null;
     tablesEl.textContent = ''; tablesEmpty.hidden = false;
     rowsEl.innerHTML = '<p class="empty">No rows.</p>';
+    chipsEl.textContent = ''; countline.textContent = '';
     stats.textContent = '';
     showError(`Could not read ${label}: ${e.message}`);
     return;
   }
   current = db.tables[0]?.name ?? null;
+  filterText = '';
+  filterEl.value = '';
   stats.textContent = `${label} — ${bytes.length.toLocaleString()} bytes, page size ${db.header.pageSize}, ${db.header.pageCount} pages, ${db.tables.length} table${db.tables.length === 1 ? '' : 's'}, UTF-8.`;
   renderTables();
   renderRows();
@@ -182,6 +238,11 @@ $('file').addEventListener('change', async (ev) => {
   const f = ev.target.files?.[0];
   if (!f) return;
   open(new Uint8Array(await f.arrayBuffer()), f.name);
+});
+
+filterEl.addEventListener('input', () => {
+  filterText = filterEl.value;
+  if (db) renderRows();
 });
 
 $('sample').addEventListener('click', async () => {
