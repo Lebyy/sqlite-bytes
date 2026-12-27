@@ -377,7 +377,7 @@ test('composite: range on the LEADING column + a bound on column 2 (col2)', () =
   const p = db.plan('m', { gte: 'g3', lt: 'g5', col2: { gte: 'k020', lt: 'k030' } }).find((c) => c.name === 'idx_m_ab');
   assert.equal(p.estimateSource, 'stats');
   assert.equal(p.matched, 12);
-  assert.equal(p.measuredPagesRead, 3);
+  assert.equal(p.measuredPagesRead, 2); // col2 lower bound is now in the descent: one leaf page fewer
   assert.equal(p.estimatedMatched, 1); // coarse: 900 * fraction(g3..g5) * fraction(k020..k030)
   assert.ok(p.estimatedPagesRead >= 1);
   // an index with no second column is dropped from the plan when col2 is given
@@ -461,4 +461,30 @@ test('stat1 composite: without stat1 the sample-prefixDistinct path is still use
   const rng = db.plan('m', { eq: ['g3'], gte: 'k020', lt: 'k030' }).find((c) => c.name === 'idx_m_ab');
   assert.equal(rng.estimatedMatched, 1);
   assert.equal(rng.matched, 6);
+});
+
+test('composite: col2 lower bound is part of the descent (fewer entries visited, same rows)', () => {
+  const db = openDatabase(load('comp.db'));
+  const full = db.seek('idx_m_ab', { gte: 'g3', lt: 'g5' });
+  const withCol2 = db.seek('idx_m_ab', { gte: 'g3', lt: 'g5', col2: { gte: 'k020', lt: 'k030' } });
+  assert.equal(withCol2.length, 12);
+  assert.equal(full.length, 180);
+  // the descent starts at (g3, k020), so the entries scanned before the first
+  // match are skipped: visited includes the entries the scan returned +
+  // filtered, not the leading range's earlier b's
+  assert.ok(withCol2.visited < full.visited, `visited ${withCol2.visited} vs ${full.visited}`);
+  assert.equal(full.visited, 180);
+  // the col2 upper bound is still a filter (b resets for the next leading
+  // value), so visited only drops by the leading-column entries before the
+  // col2 lower bound — recorded honestly
+  assert.equal(withCol2.visited, 168);
+  assert.ok(withCol2.pagesRead < full.pagesRead, `pages ${withCol2.pagesRead} vs ${full.pagesRead}`);
+  // identical rows to the golden (same as slice 19)
+  const gold = live('comp.db', "select a,b,c from m indexed by idx_m_ab where a>='g3' and a<'g5' and b>='k020' and b<'k030'") ?? golden('comp2-range.golden.json');
+  assert.deepEqual(withCol2.map((r) => [r[0], r[1], r[2]]), gold.map((r) => [r.a, r.b, r.c]));
+  // gt on col2 is exclusive; prefix on col2 still filters
+  const gt = db.seek('idx_m_ab', { gte: 'g3', lt: 'g5', col2: { gt: 'k020', lt: 'k030' } });
+  assert.ok(gt.every((r) => r[1] > 'k020' && r[1] < 'k030'));
+  assert.equal(gt.length, withCol2.length); // no rows have b == 'k020' in this fixture
+  assert.ok(db.seek('idx_m_ab', { gte: 'g3', lt: 'g5', col2: { prefix: 'k02' } }).every((r) => r[1].startsWith('k02')));
 });

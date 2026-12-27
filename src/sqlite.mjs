@@ -839,8 +839,18 @@ export function openDatabase(bytes) {
         upper = eqArr && eqArr.length >= 1 ? (ub === undefined ? undefined : [...eqArr, ub]) : ub;
       }
 
+      // col2 bound into the descent: for a leading-column range (not an eq
+      // array) the lower bound is the lexicographic pair [leadLower, col2Lower]
+      // so the scan starts at the first entry with b >= col2.gte and skips the
+      // earlier b's of the leading column; the col2 upper stays a filter because
+      // b resets for the next leading value.
+      let scanLower = lower;
+      if (col2 && col2 !== null && !eqArr && Array.isArray(lower) === false && lower !== undefined
+          && (col2.gte !== undefined || col2.gt !== undefined)) {
+        scanLower = [lower, col2.gte ?? col2.gt];
+      }
       const inclusiveUpper = lte !== undefined && lte !== null;
-      const scan = scanIndex(bytes, header, ix.rootPage, lower, upper, prefix ?? null, orders, !inclusiveUpper, collations);
+      const scan = scanIndex(bytes, header, ix.rootPage, scanLower, upper, prefix ?? null, orders, !inclusiveUpper, collations);
       let entries = scan.entries;
       // gt excludes the bound itself; eq keeps only exact leading-column matches
       if (gt !== undefined && gt !== null) {
@@ -869,6 +879,7 @@ export function openDatabase(bytes) {
         });
       }
       Object.defineProperty(entries, 'pagesRead', { value: scan.pagesRead, enumerable: false });
+      Object.defineProperty(entries, 'visited', { value: scan.entries.length, enumerable: false });
       return entries;
     },
     /**
