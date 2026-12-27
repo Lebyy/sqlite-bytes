@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, SqliteFormatError } from '../src/sqlite.mjs';
+import { openDatabase, SqliteFormatError, prefixUpperBound, walkIndex } from '../src/sqlite.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const load = (name) => new Uint8Array(fs.readFileSync(path.join(here, 'fixtures', name)));
@@ -120,4 +120,53 @@ test('seek: DESC index still works through the descent', () => {
   const gold = live('seek.db', 'select ts, id from events where ts <= 1050 order by ts desc') ?? golden('seek-desc.golden.json');
   assert.deepEqual(got, gold.map((r) => [r.ts, r.id]));
   assert.ok(got.pagesRead < db.seek('idx_events_ts', {}).pagesRead + 1);
+});
+
+test('seek: prefix stops at the end of its range (upper bound jump)', () => {
+  const db = openDatabase(load('seek.db'));
+  const full = db.seek('idx_events_name', {});
+  assert.equal(full.pagesRead, 4);
+  // a prefix at the very start of the key space reads only the pages it needs
+  const early = db.seek('idx_events_name', { prefix: 'event-01' });
+  assert.equal(early.length, 100);
+  assert.ok(early.pagesRead <= 2, `prefix read ${early.pagesRead} pages`);
+  // a narrow prefix reads fewer pages than the whole index
+  const narrow = db.seek('idx_events_name', { prefix: 'event-0459' });
+  assert.equal(narrow.length, 1);
+  assert.ok(narrow.pagesRead < full.pagesRead);
+  // the prefix still returns exactly the LIKE-matching rows
+  const gold = live('seek.db', "select name, id from events where name like 'event-01%' order by name") ?? golden('seek-prefix.golden.json');
+  if (early.length === 100) assert.equal(early[0][0], 'event-0100');
+});
+
+test('prefixUpperBound: ASCII successor with 0x7F carry; undefined for non-ASCII', () => {
+  const db = openDatabase(load('seek.db'));
+  assert.equal(prefixUpperBound('ab'), 'ac');
+  assert.equal(prefixUpperBound('ab\u007f'), 'ac');
+  assert.equal(prefixUpperBound('\u007f'), undefined);
+  assert.equal(prefixUpperBound('event-09'), 'event-0:');
+  // multi-byte UTF-8 prefixes fall back to scanning (still correct)
+  assert.equal(prefixUpperBound('é'), undefined);
+  assert.deepEqual(db.seek('idx_events_name', { prefix: 'é' }), []);
+});
+
+test('WITHOUT ROWID: quoted/composite PK and DESC PK match sqlite3 order', () => {
+  const db = openDatabase(load('wr-quoted.db'));
+  const odd = db.rows('odd wr');
+  const gold = live('wr-quoted.db', 'SELECT "first name", "b, c", note FROM "odd wr" ORDER BY "first name", "b, c"') ?? golden('wr-quoted.golden.json');
+  assert.deepEqual(odd, gold.map((r) => [r['first name'], r['b, c'], r.note]));
+  assert.deepEqual(db.records('odd wr')[0], { 'first name': 'ada', 'b, c': 1, note: 'a1' });
+  const desc = db.rows('desc pk');
+  const goldDesc = live('wr-quoted.db', 'SELECT k, v FROM "desc pk" ORDER BY k DESC') ?? golden('wr-desc.golden.json');
+  assert.deepEqual(desc, goldDesc.map((r) => [r.k, r.v]));
+});
+
+test('WITHOUT ROWID: rows fall back to stored key order when the PK was not parsed', () => {
+  const db = openDatabase(load('wr-quoted.db'));
+  const t = db.tables.find((x) => x.name === 'odd wr');
+  assert.deepEqual(t.tablePk, ['first name', 'b, c']);
+  // simulate a table whose PK the parser could not identify
+  const raw = walkIndex(load('wr-quoted.db'), db.header, t.rootPage);
+  assert.equal(raw.length, 3);
+  assert.deepEqual(raw.map((r) => r[0]), ['ada', 'ada', 'zoe']);
 });

@@ -364,6 +364,22 @@ function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperE
   return { entries: out, pagesRead };
 }
 
+/**
+ * Exclusive upper bound for a TEXT prefix: the last ASCII byte incremented,
+ * carrying over 0x7F/0xFF. `abc` -> `abd`; `ab\u007f` -> `ac`. Returns
+ * undefined for non-ASCII prefixes (multi-byte UTF-8 needs a byte-wise bound
+ * JS strings cannot represent) and for an all-0xFF prefix — the caller then
+ * scans to the end of the range.
+ */
+export function prefixUpperBound(prefix) {
+  for (let i = 0; i < prefix.length; i += 1) if (prefix.charCodeAt(i) > 0x7f) return undefined;
+  const codes = [...prefix].map((c) => c.charCodeAt(0));
+  for (let i = codes.length - 1; i >= 0; i -= 1) {
+    if (codes[i] < 0x7f) { codes[i] += 1; return String.fromCharCode(...codes.slice(0, i + 1)); }
+  }
+  return undefined;
+}
+
 /** Open a database file buffer: { header, tables }. */
 export function openDatabase(bytes) {
   const header = readHeader(bytes);
@@ -426,9 +442,15 @@ export function openDatabase(bytes) {
     rows(tableName) {
       const t = find(tableName);
       if (t.withoutRowid) {
-        if (!t.columns || !t.tablePk) throw new SqliteFormatError(`table ${t.name} is WITHOUT ROWID and has no PRIMARY KEY to order by`);
+        // Rows live in the table's own root page as an index B-tree, in PK
+        // order. SQLite requires a PRIMARY KEY on WITHOUT ROWID tables; if
+        // this reader could not identify it, return the records as stored
+        // (key order) instead of guessing a column permutation.
+        if (!t.columns) throw new SqliteFormatError(`table ${t.name} is WITHOUT ROWID but its columns could not be parsed`);
+        const recs = walkIndex(bytes, header, t.rootPage);
+        if (!t.tablePk) return recs;
         const order = indexRecordOrder(t.columns, t.tablePk);
-        return walkIndex(bytes, header, t.rootPage).map((rec) => order.map((colIdx) => rec[colIdx] ?? null));
+        return recs.map((rec) => order.map((colIdx) => rec[colIdx] ?? null));
       }
       return walkTable(bytes, header, t.rootPage).map((r) => {
         const v = r.values.slice();
@@ -475,6 +497,7 @@ export function openDatabase(bytes) {
       else if (prefix !== undefined && prefix !== null) lower = prefix;
       if (lt !== undefined && lt !== null) upper = lt;
       else if (lte !== undefined && lte !== null) upper = lte;
+      else if (prefix !== undefined && prefix !== null) upper = prefixUpperBound(prefix); // stop at the end of the prefix range
 
       const inclusiveUpper = lte !== undefined && lte !== null;
       const scan = scanIndex(bytes, header, ix.rootPage, lower, upper, prefix ?? null, orders, !inclusiveUpper);
