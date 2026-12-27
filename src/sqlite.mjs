@@ -271,15 +271,29 @@ export function tableShape(table) {
   return { ...shape, name: table.name, virtual: false, tablePk };
 }
 
+/** A raw UTF-8 byte bound (may end mid-character) used as a seek limit. */
+export class ByteBound {
+  constructor(bytes) { this.bytes = bytes; }
+}
+
 /** SQLite's BINARY collation: UTF-8 byte order, then the type rank. */
 export function compareBinary(a, b) {
-  const rank = (v) => (v === null || v === undefined ? 0 : typeof v === 'number' || typeof v === 'bigint' ? 1 : v instanceof Uint8Array ? 3 : 2);
+  const bound = (v) => (v instanceof ByteBound ? v.bytes : null);
+  const rank = (v) => {
+    if (v === null || v === undefined) return 0;
+    if (v instanceof ByteBound) return 2;
+    if (typeof v === 'number' || typeof v === 'bigint') return 1;
+    if (v instanceof Uint8Array) return 3;
+    return 2;
+  };
   const ra = rank(a); const rb = rank(b);
   if (ra !== rb) return ra < rb ? -1 : 1;
   if (ra === 0) return 0;
   if (ra === 1) return Number(a) < Number(b) ? -1 : Number(a) > Number(b) ? 1 : 0;
   if (ra === 2) {
-    const x = new TextEncoder().encode(String(a)); const y = new TextEncoder().encode(String(b));
+    // a ByteBound compares as raw bytes; a string compares as its UTF-8 bytes
+    const toBytes = (v) => bound(v) ?? (v instanceof Uint8Array ? v : new TextEncoder().encode(String(v)));
+    const x = toBytes(a); const y = toBytes(b);
     for (let i = 0; i < Math.min(x.length, y.length); i += 1) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
     return x.length < y.length ? -1 : x.length > y.length ? 1 : 0;
   }
@@ -294,9 +308,26 @@ export function compareNoCase(a, b) {
   return compareBinary(fold(a), fold(b));
 }
 
+/** User-registered collations: name (uppercase) -> compare(a, b) => -1|0|1. */
+const collationRegistry = new Map();
+
+/** Register a collation so db.seek()/db.indexes() can use it. */
+export function registerCollation(name, cmp) {
+  if (typeof name !== 'string' || name.length === 0) throw new SqliteFormatError('collation name must be a non-empty string');
+  if (typeof cmp !== 'function') throw new SqliteFormatError('collation comparator must be a function');
+  collationRegistry.set(name.toUpperCase(), cmp);
+  return cmp;
+}
+
+/** Remove a registered collation (returns true if it was there). */
+export function unregisterCollation(name) {
+  return collationRegistry.delete(String(name).toUpperCase());
+}
+
 /** Pick the comparator for a column's collation; unknown collations fall back to BINARY. */
 export function comparatorFor(collation) {
   const c = String(collation || 'BINARY').toUpperCase();
+  if (collationRegistry.has(c)) return { compare: collationRegistry.get(c), supported: true, name: c, registered: true };
   if (c === 'NOCASE') return { compare: compareNoCase, supported: true, name: 'NOCASE' };
   if (c === 'BINARY') return { compare: compareBinary, supported: true, name: 'BINARY' };
   return { compare: compareBinary, supported: false, name: c };
@@ -386,22 +417,22 @@ function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperE
 /**
  * Exclusive upper bound for a TEXT prefix, byte-wise over UTF-8: increment the
  * last byte that is not 0xFF and keep the bytes before it. `abc` -> `abd`;
- * `café` (63 61 66 c3 a9) -> `cafê` (63 61 66 c3 aa). When the incremented
- * byte starts a multi-byte sequence (e.g. 0x7F -> 0x80) or every byte is
- * 0xFF, the result would not decode cleanly: return undefined and let the
- * caller scan to the end of the range.
+ * `café` (63 61 66 c3 a9) -> `cafê`. When the incremented bytes are not valid
+ * UTF-8 on their own (`0x7F` -> `0x80`, `ÿ` c3 bf -> c4 00) the bound is
+ * returned as a raw ByteBound so the scan can still compare bytes and stop at
+ * the end of the prefix range. Returns undefined only when every byte is 0xFF.
  */
 export function prefixUpperBound(prefix) {
   const bytes = Array.from(new TextEncoder().encode(prefix));
   for (let i = bytes.length - 1; i >= 0; i -= 1) {
     if (bytes[i] < 0xff) {
-      const out = bytes.slice(0, i + 1);
+      const out = Uint8Array.from(bytes.slice(0, i + 1));
       out[i] += 1;
-      // the cut must still be valid UTF-8, or JS cannot represent the bound
       try {
-        const str = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(out));
-        return str;
-      } catch { return undefined; }
+        return new TextDecoder('utf-8', { fatal: true }).decode(out);
+      } catch {
+        return new ByteBound(out);
+      }
     }
   }
   return undefined;

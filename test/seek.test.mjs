@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, SqliteFormatError, prefixUpperBound, walkIndex, comparatorFor, compareBinary } from '../src/sqlite.mjs';
+import { openDatabase, SqliteFormatError, prefixUpperBound, walkIndex, comparatorFor, compareBinary, registerCollation, unregisterCollation, ByteBound } from '../src/sqlite.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const load = (name) => new Uint8Array(fs.readFileSync(path.join(here, 'fixtures', name)));
@@ -142,14 +142,14 @@ test('seek: prefix stops at the end of its range (upper bound jump)', () => {
 test('prefixUpperBound: byte-wise successor over UTF-8, undefined only when every byte is 0xFF', () => {
   const db = openDatabase(load('seek.db'));
   assert.equal(prefixUpperBound('ab'), 'ac');
-  assert.equal(prefixUpperBound('ab\u007f'), undefined); // 0x7F -> 0x80 is a bare continuation byte
-  assert.equal(prefixUpperBound('\u007f'), undefined); // 0x7F -> 0x80 would be a bare continuation byte
+  assert.ok(prefixUpperBound('ab\u007f') instanceof ByteBound); // 0x7F -> 0x80 is not valid UTF-8 alone
+
   assert.equal(prefixUpperBound('event-09'), 'event-0:');
   // multi-byte UTF-8: the last byte is incremented (é = c3 a9 -> c3 aa = ê)
   assert.equal(prefixUpperBound('café'), 'cafê');
   assert.equal(prefixUpperBound('日本'), '日札');
-  assert.equal(prefixUpperBound('\u00ff'), undefined); // c3 bf -> c4 00 is not valid UTF-8 at the cut
-  assert.equal(prefixUpperBound('\u007f'), undefined);
+  assert.ok(prefixUpperBound('\u00ff') instanceof ByteBound); // c3 bf -> c4 00 is not valid UTF-8 at the cut
+  assert.ok(prefixUpperBound('\u007f') instanceof ByteBound);
   assert.deepEqual(db.seek('idx_events_name', { prefix: 'é' }), []);
 });
 
@@ -221,4 +221,62 @@ test('collation: prefix seek on a NOCASE index is refused; unknown collations fa
   const unknown = comparatorFor('MY_COLLATION');
   assert.equal(unknown.supported, false);
   assert.equal(unknown.compare('A', 'b'), compareBinary('A', 'b'));
+});
+
+test('prefix: byte-cut bounds work for any UTF-8 cut (ÿ, 0x7F, 日, ~)', () => {
+  const db = openDatabase(load('bytecut.db'));
+  assert.equal(db.seek('idx_t_s', {}).pagesRead, 4); // full walk
+  // ÿ = c3 bf -> bound c4 00 (invalid UTF-8, so a ByteBound)
+  const y = db.seek('idx_t_s', { prefix: 'ÿ' });
+  assert.deepEqual(y, [['ÿ', 1]]);
+  assert.ok(prefixUpperBound('ÿ') instanceof ByteBound);
+  assert.equal(y.pagesRead, 2);
+  // 0x7F -> 0x80
+  assert.ok(prefixUpperBound('\u007f') instanceof ByteBound);
+  assert.deepEqual(db.seek('idx_t_s', { prefix: '\u007f' }), [['\x7fstart', 12]]);
+  // valid multi-byte cuts
+  assert.deepEqual(db.seek('idx_t_s', { prefix: '日' }), [['日本', 3]]);
+  assert.deepEqual(db.seek('idx_t_s', { prefix: '日本' }), [['日本', 3]]);
+  assert.deepEqual(db.seek('idx_t_s', { prefix: 'a\u007f' }), [['a\x7f', 4]]);
+  assert.deepEqual(db.seek('idx_t_s', { prefix: '~' }), [['~tilde', 11]]);
+  for (const p of ['ÿ', '\u007f', '日', '~']) {
+    const r = db.seek('idx_t_s', { prefix: p });
+    assert.ok(r.pagesRead < 4, `${JSON.stringify(p)} read ${r.pagesRead} of 4 pages`);
+  }
+});
+
+test('prefix: byte-cut prefix results match sqlite3 goldens', () => {
+  const db = openDatabase(load('bytecut.db'));
+  const yGold = live('bytecut.db', "select s,id from t indexed by idx_t_s where s >= 'ÿ'") ?? golden('bytecut-y.golden.json');
+  assert.deepEqual(db.seek('idx_t_s', { gte: 'ÿ' }), yGold.map((r) => [r.s, r.id]));
+  const s7Gold = live('bytecut.db', 'select s,id from t indexed by idx_t_s where s >= char(127)') ?? golden('bytecut-7f.golden.json');
+  assert.deepEqual(db.seek('idx_t_s', { gte: '\u007f' }), s7Gold.map((r) => [r.s, r.id]));
+  const jpGold = live('bytecut.db', "select s,id from t indexed by idx_t_s where s like '日%'") ?? golden('bytecut-jp.golden.json');
+  assert.deepEqual(db.seek('idx_t_s', { prefix: '日' }), jpGold.map((r) => [r.s, r.id]));
+});
+
+test('collation registry: registerCollation("RTRIM") makes an RTRIM index order like sqlite3', () => {
+  const db = openDatabase(load('bytecut.db'));
+  const rtrim = (a, b) => compareBinary(
+    typeof a === 'string' ? a.replace(/ +$/, '') : a,
+    typeof b === 'string' ? b.replace(/ +$/, '') : b,
+  );
+  try {
+    assert.equal(comparatorFor('RTRIM').supported, false); // not built in
+    registerCollation('RTRIM', rtrim);
+    const ix = db.indexes('r').find((x) => x.name === 'idx_r_w');
+    assert.deepEqual(ix.collations, ['RTRIM']);
+    assert.equal(comparatorFor('RTRIM').supported, true);
+    const got = db.seek('idx_r_w', {});
+    const gold = live('bytecut.db', 'select w,id from r indexed by idx_r_w') ?? golden('bytecut-rtrim.golden.json');
+    assert.deepEqual(got, gold.map((r) => [r.w, r.id]));
+    assert.equal(got.length, 301);
+    // "row 001   " and "row 001" are equal under RTRIM
+    assert.deepEqual(db.seek('idx_r_w', { eq: 'row 001' }).map((r) => r[1]), [1, 301]);
+  } finally {
+    unregisterCollation('RTRIM');
+  }
+  assert.equal(comparatorFor('RTRIM').supported, false); // back to BINARY fallback
+  // unknown collation still falls back to BINARY without throwing
+  assert.equal(comparatorFor('WEIRD').compare('a', 'B'), compareBinary('a', 'B'));
 });
