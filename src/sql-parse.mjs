@@ -284,16 +284,23 @@ export function parseCreateIndex(sql) {
   const close = skipParens(tokens, i) - 1;
   const columns = [];
   const orders = [];
+  const collations = [];
   for (const part of splitTopLevel(tokens.slice(i + 1, close))) {
     if (part.length === 0) throw new SqlParseError('empty index column');
+    const order = part.some((t) => isWord(t, 'DESC')) ? -1 : 1;
+    // COLLATE <name> may follow the column name (before or after ASC/DESC)
+    let collation = 'BINARY';
+    for (let k = 1; k < part.length - 1; k += 1) {
+      if (isWord(part[k], 'COLLATE') && isName(part[k + 1])) collation = String(part[k + 1].value).toUpperCase();
+    }
     if (isName(part[0]) && (part.length === 1 || isWord(part[1], 'COLLATE') || isWord(part[1], 'ASC') || isWord(part[1], 'DESC'))) {
       columns.push(part[0].value);
-      orders.push(part.some((t) => isWord(t, 'DESC')) ? -1 : 1);
     } else {
       // expression index: keep the prefix text as a readable placeholder
       columns.push(part.map((t) => t.value).join(''));
-      orders.push(part.some((t) => isWord(t, 'DESC')) ? -1 : 1);
     }
+    orders.push(order);
+    collations.push(collation);
   }
   let where = null;
   const w = tokens.slice(close + 1).findIndex((t) => isWord(t, 'WHERE'));
@@ -301,7 +308,7 @@ export function parseCreateIndex(sql) {
     const rest = tokens.slice(close + 1 + w + 1);
     where = rest.map((t) => (t.type === 'string' ? `'${t.value}'` : t.value)).join(' ');
   }
-  return { name, table: tbl.name, columns, orders, unique, where };
+  return { name, table: tbl.name, columns, orders, collations, unique, where };
 }
 
 /** Column lists for table-level / column-level UNIQUE constraints, for auto-indexes. */

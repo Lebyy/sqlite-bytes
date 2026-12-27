@@ -271,24 +271,43 @@ export function tableShape(table) {
   return { ...shape, name: table.name, virtual: false, tablePk };
 }
 
-/** SQLite's cross-type ordering: NULL < numbers < text < blobs. */
-function compareValues(a, b) {
+/** SQLite's BINARY collation: UTF-8 byte order, then the type rank. */
+export function compareBinary(a, b) {
   const rank = (v) => (v === null || v === undefined ? 0 : typeof v === 'number' || typeof v === 'bigint' ? 1 : v instanceof Uint8Array ? 3 : 2);
   const ra = rank(a); const rb = rank(b);
   if (ra !== rb) return ra < rb ? -1 : 1;
   if (ra === 0) return 0;
   if (ra === 1) return Number(a) < Number(b) ? -1 : Number(a) > Number(b) ? 1 : 0;
-  if (ra === 2) return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
+  if (ra === 2) {
+    const x = new TextEncoder().encode(String(a)); const y = new TextEncoder().encode(String(b));
+    for (let i = 0; i < Math.min(x.length, y.length); i += 1) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
+    return x.length < y.length ? -1 : x.length > y.length ? 1 : 0;
+  }
   const x = a; const y = b;
   for (let i = 0; i < Math.min(x.length, y.length); i += 1) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
   return x.length < y.length ? -1 : x.length > y.length ? 1 : 0;
 }
 
+/** NOCASE (ASCII only): fold A-Z to a-z, then compare as BINARY. */
+export function compareNoCase(a, b) {
+  const fold = (v) => (typeof v === 'string' ? v.replace(/[A-Z]/g, (c) => c.toLowerCase()) : v);
+  return compareBinary(fold(a), fold(b));
+}
+
+/** Pick the comparator for a column's collation; unknown collations fall back to BINARY. */
+export function comparatorFor(collation) {
+  const c = String(collation || 'BINARY').toUpperCase();
+  if (c === 'NOCASE') return { compare: compareNoCase, supported: true, name: 'NOCASE' };
+  if (c === 'BINARY') return { compare: compareBinary, supported: true, name: 'BINARY' };
+  return { compare: compareBinary, supported: false, name: c };
+}
+
 /** Compare an index entry against a key (scalar or array) using the index's orders. */
-function compareEntry(entry, key, orders) {
+function compareEntry(entry, key, orders, collations) {
   const ks = Array.isArray(key) ? key : [key];
   for (let i = 0; i < ks.length; i += 1) {
-    const c = compareValues(entry[i], ks[i]) * (orders[i] ?? 1);
+    const cmp = comparatorFor(collations && collations[i]).compare;
+    const c = cmp(entry[i], ks[i]) * (orders[i] ?? 1);
     if (c !== 0) return c;
   }
   return 0;
@@ -300,7 +319,7 @@ function compareEntry(entry, key, orders) {
  * subtrees whose largest key is below `lower` are skipped entirely.
  * Returns { entries, pagesRead }.
  */
-function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperExclusive = true) {
+function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperExclusive = true, collations = null) {
   const out = [];
   let pagesRead = 0;
   let stop = false;
@@ -310,14 +329,14 @@ function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperE
       const [total, p] = readVarint(pg, ptr);
       const local = localSize(header, Number(total), true);
       const entry = decodeRecord(readPayload(bytes, header, pageStart, p, local, Number(total)));
-      if (lower !== undefined && compareEntry(entry, lower, orders) < 0) continue;
+      if (lower !== undefined && compareEntry(entry, lower, orders, collations) < 0) continue;
       if (upper !== undefined) {
-        const c = compareEntry(entry, upper, orders);
+        const c = compareEntry(entry, upper, orders, collations);
         if (c > 0 || (c === 0 && upperExclusive)) { stop = true; return; }
       }
       if (prefix !== undefined && prefix !== null) {
         if (!(typeof entry[0] === 'string' && entry[0].startsWith(prefix))) {
-          if (compareEntry(entry, prefix, orders) > 0) { stop = true; return; }
+          if (compareEntry(entry, prefix, orders, collations) > 0) { stop = true; return; }
           continue;
         }
       }
@@ -338,18 +357,18 @@ function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperE
         const [total, p] = readVarint(pg, ptr + 4);
         const local = localSize(header, Number(total), true);
         const key = decodeRecord(readPayload(bytes, header, pageStart, p, local, Number(total)));
-        if (lower !== undefined && compareEntry(key, lower, orders) < 0) continue; // skip whole subtree
+        if (lower !== undefined && compareEntry(key, lower, orders, collations) < 0) continue; // skip whole subtree
         visit(u32(pg, ptr));
         if (stop) return;
         // the interior key is itself an entry (it lives in no leaf)
-        if (lower !== undefined && compareEntry(key, lower, orders) < 0) continue;
+        if (lower !== undefined && compareEntry(key, lower, orders, collations) < 0) continue;
         if (upper !== undefined) {
-          const c = compareEntry(key, upper, orders);
+          const c = compareEntry(key, upper, orders, collations);
           if (c > 0 || (c === 0 && upperExclusive)) { stop = true; return; }
         }
         if (prefix !== undefined && prefix !== null) {
           if (!(typeof key[0] === 'string' && key[0].startsWith(prefix))) {
-            if (compareEntry(key, prefix, orders) > 0) { stop = true; return; }
+            if (compareEntry(key, prefix, orders, collations) > 0) { stop = true; return; }
             continue;
           }
         }
@@ -365,17 +384,25 @@ function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperE
 }
 
 /**
- * Exclusive upper bound for a TEXT prefix: the last ASCII byte incremented,
- * carrying over 0x7F/0xFF. `abc` -> `abd`; `ab\u007f` -> `ac`. Returns
- * undefined for non-ASCII prefixes (multi-byte UTF-8 needs a byte-wise bound
- * JS strings cannot represent) and for an all-0xFF prefix — the caller then
- * scans to the end of the range.
+ * Exclusive upper bound for a TEXT prefix, byte-wise over UTF-8: increment the
+ * last byte that is not 0xFF and keep the bytes before it. `abc` -> `abd`;
+ * `café` (63 61 66 c3 a9) -> `cafê` (63 61 66 c3 aa). When the incremented
+ * byte starts a multi-byte sequence (e.g. 0x7F -> 0x80) or every byte is
+ * 0xFF, the result would not decode cleanly: return undefined and let the
+ * caller scan to the end of the range.
  */
 export function prefixUpperBound(prefix) {
-  for (let i = 0; i < prefix.length; i += 1) if (prefix.charCodeAt(i) > 0x7f) return undefined;
-  const codes = [...prefix].map((c) => c.charCodeAt(0));
-  for (let i = codes.length - 1; i >= 0; i -= 1) {
-    if (codes[i] < 0x7f) { codes[i] += 1; return String.fromCharCode(...codes.slice(0, i + 1)); }
+  const bytes = Array.from(new TextEncoder().encode(prefix));
+  for (let i = bytes.length - 1; i >= 0; i -= 1) {
+    if (bytes[i] < 0xff) {
+      const out = bytes.slice(0, i + 1);
+      out[i] += 1;
+      // the cut must still be valid UTF-8, or JS cannot represent the bound
+      try {
+        const str = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(out));
+        return str;
+      } catch { return undefined; }
+    }
   }
   return undefined;
 }
@@ -403,7 +430,7 @@ export function openDatabase(bytes) {
   const autoIndexes = tables.map((t) => ({ table: t, cols: t.shape ? uniqueConstraints(t.shape) : [] }));
   const indexEntries = entries.filter((e) => e.type === 'index').map((e) => {
     const table = tables.find((t) => t.name === e.tableName) || null;
-    let columns = null; let orders = null; let unique = false; let where = null; let auto = false; let parseError = null;
+    let columns = null; let orders = null; let collations = null; let unique = false; let where = null; let auto = false; let parseError = null;
     if (e.sql === null || e.sql === undefined) {
       auto = true;
       // derive the ordinal from the auto-index name: sqlite_autoindex_<table>_<n>
@@ -411,17 +438,17 @@ export function openDatabase(bytes) {
       const n = m ? Number(m[2]) : 1;
       const rec = autoIndexes.find((a) => a.table.name === e.tableName);
       if (rec && rec.cols[n - 1]) columns = rec.cols[n - 1].slice();
-      if (columns) orders = columns.map(() => 1);
+      if (columns) { orders = columns.map(() => 1); collations = columns.map(() => 'BINARY'); }
       unique = true;
     } else {
       try {
         const parsed = parseCreateIndex(e.sql);
-        columns = parsed.columns; orders = parsed.orders; unique = parsed.unique; where = parsed.where;
+        columns = parsed.columns; orders = parsed.orders; collations = parsed.collations; unique = parsed.unique; where = parsed.where;
       } catch (err) {
         parseError = err.message;
       }
     }
-    return { ...e, table: e.tableName, columns, orders, unique, where, auto, parseError, rootPage: e.rootPage };
+    return { ...e, table: e.tableName, columns, orders, collations, unique, where, auto, parseError, rootPage: e.rootPage };
   });
   const indexesFor = (tableName) => indexEntries.filter((x) => x.table === tableName);
   const find = (tableName) => {
@@ -483,10 +510,12 @@ export function openDatabase(bytes) {
       if (!ix) throw new SqliteFormatError(`no such index: ${indexName}`);
       if (!ix.rootPage) throw new SqliteFormatError(`index ${indexName} has no root page`);
       const orders = ix.orders || (ix.columns ? ix.columns.map(() => 1) : null);
+      const collations = ix.collations || (ix.columns ? ix.columns.map(() => 'BINARY') : null);
       if (!ix.columns || !orders) throw new SqliteFormatError(`index ${indexName} has no parsed columns`);
       if (prefix !== undefined && prefix !== null) {
         if (typeof prefix !== 'string') throw new SqliteFormatError('prefix must be a string');
         if (orders[0] === -1) throw new SqliteFormatError('prefix seek needs an ASC leading column');
+        if (String(collations[0]).toUpperCase() === 'NOCASE') throw new SqliteFormatError('prefix seek needs a BINARY leading column (NOCASE cannot use a byte prefix)');
       }
       // The descent starts at the strongest lower bound; equality is a lower
       // bound plus a filter, so the scan can stop at the upper bound.
@@ -500,11 +529,11 @@ export function openDatabase(bytes) {
       else if (prefix !== undefined && prefix !== null) upper = prefixUpperBound(prefix); // stop at the end of the prefix range
 
       const inclusiveUpper = lte !== undefined && lte !== null;
-      const scan = scanIndex(bytes, header, ix.rootPage, lower, upper, prefix ?? null, orders, !inclusiveUpper);
+      const scan = scanIndex(bytes, header, ix.rootPage, lower, upper, prefix ?? null, orders, !inclusiveUpper, collations);
       let entries = scan.entries;
       // gt excludes the bound itself; eq keeps only exact leading-column matches
-      if (gt !== undefined && gt !== null) entries = entries.filter((e) => compareEntry(e, gt, orders) > 0);
-      if (eq !== undefined && eq !== null) entries = entries.filter((e) => compareEntry(e, eq, orders) === 0);
+      if (gt !== undefined && gt !== null) entries = entries.filter((e) => compareEntry(e, gt, orders, collations) > 0);
+      if (eq !== undefined && eq !== null) entries = entries.filter((e) => compareEntry(e, eq, orders, collations) === 0);
       Object.defineProperty(entries, 'pagesRead', { value: scan.pagesRead, enumerable: false });
       return entries;
     },
@@ -513,9 +542,9 @@ export function openDatabase(bytes) {
      * unique, partial WHERE text, and `auto` for SQLite's automatic indexes.
      */
     indexes(tableName) {
-      if (tableName === undefined) return indexEntries.map(({ name, table, rootPage, columns, orders, unique, where, auto }) => ({ name, table, rootPage, columns, orders, unique, where, auto }));
+      if (tableName === undefined) return indexEntries.map(({ name, table, rootPage, columns, orders, collations, unique, where, auto }) => ({ name, table, rootPage, columns, orders, collations, unique, where, auto }));
       find(tableName);
-      return indexesFor(tableName).map(({ name, table, rootPage, columns, orders, unique, where, auto }) => ({ name, table, rootPage, columns, orders, unique, where, auto }));
+      return indexesFor(tableName).map(({ name, table, rootPage, columns, orders, collations, unique, where, auto }) => ({ name, table, rootPage, columns, orders, collations, unique, where, auto }));
     },
     /**
      * Raw index entries of `indexName` in key order. Each is an array of

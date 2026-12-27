@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { openDatabase, SqliteFormatError, prefixUpperBound, walkIndex } from '../src/sqlite.mjs';
+import { openDatabase, SqliteFormatError, prefixUpperBound, walkIndex, comparatorFor, compareBinary } from '../src/sqlite.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const load = (name) => new Uint8Array(fs.readFileSync(path.join(here, 'fixtures', name)));
@@ -139,14 +139,17 @@ test('seek: prefix stops at the end of its range (upper bound jump)', () => {
   if (early.length === 100) assert.equal(early[0][0], 'event-0100');
 });
 
-test('prefixUpperBound: ASCII successor with 0x7F carry; undefined for non-ASCII', () => {
+test('prefixUpperBound: byte-wise successor over UTF-8, undefined only when every byte is 0xFF', () => {
   const db = openDatabase(load('seek.db'));
   assert.equal(prefixUpperBound('ab'), 'ac');
-  assert.equal(prefixUpperBound('ab\u007f'), 'ac');
-  assert.equal(prefixUpperBound('\u007f'), undefined);
+  assert.equal(prefixUpperBound('ab\u007f'), undefined); // 0x7F -> 0x80 is a bare continuation byte
+  assert.equal(prefixUpperBound('\u007f'), undefined); // 0x7F -> 0x80 would be a bare continuation byte
   assert.equal(prefixUpperBound('event-09'), 'event-0:');
-  // multi-byte UTF-8 prefixes fall back to scanning (still correct)
-  assert.equal(prefixUpperBound('é'), undefined);
+  // multi-byte UTF-8: the last byte is incremented (é = c3 a9 -> c3 aa = ê)
+  assert.equal(prefixUpperBound('café'), 'cafê');
+  assert.equal(prefixUpperBound('日本'), '日札');
+  assert.equal(prefixUpperBound('\u00ff'), undefined); // c3 bf -> c4 00 is not valid UTF-8 at the cut
+  assert.equal(prefixUpperBound('\u007f'), undefined);
   assert.deepEqual(db.seek('idx_events_name', { prefix: 'é' }), []);
 });
 
@@ -169,4 +172,53 @@ test('WITHOUT ROWID: rows fall back to stored key order when the PK was not pars
   const raw = walkIndex(load('wr-quoted.db'), db.header, t.rootPage);
   assert.equal(raw.length, 3);
   assert.deepEqual(raw.map((r) => r[0]), ['ada', 'ada', 'zoe']);
+});
+
+test('collation: BINARY index seek matches sqlite3 on non-ASCII keys (café, combining, 日本)', () => {
+  const db = openDatabase(load('collation.db'));
+  const got = db.seek('idx_words_bin', { gte: 'caf' });
+  const gold = live('collation.db', "select w,id from words indexed by idx_words_bin where w >= 'caf'") ?? golden('collation-prefix.golden.json');
+  assert.deepEqual(got, gold.map((r) => [r.w, r.id]));
+  // byte-wise UTF-8 prefix: café -> café with the last byte bumped (c3 a9 -> c3 aa)
+  assert.equal(prefixUpperBound('café'), 'cafê');
+  const pre = db.seek('idx_words_bin', { prefix: 'caf' });
+  assert.deepEqual(pre, [['cafe\u0301', 2], ['café', 1]]);
+  assert.ok(pre.pagesRead < db.seek('idx_words_bin', {}).pagesRead, `prefix ${pre.pagesRead} vs all ${db.seek('idx_words_bin', {}).pagesRead}`);
+  const likeGold = live('collation.db', "select w,id from words where w like 'caf%' order by w") ?? golden('collation-like.golden.json');
+  assert.deepEqual(pre, likeGold.map((r) => [r.w, r.id]));
+});
+
+test('collation: NOCASE index orders ASCII case-insensitively and matches sqlite3', () => {
+  const db = openDatabase(load('collation.db'));
+  const ix = db.indexes('words').find((x) => x.name === 'idx_words_nocase');
+  assert.deepEqual(ix.collations, ['NOCASE']);
+  assert.deepEqual(ix.orders, [1]);
+  const got = db.seek('idx_words_nocase', {});
+  const gold = live('collation.db', 'select w,id from words indexed by idx_words_nocase') ?? golden('collation-nocase.golden.json'); // index order (ties: rowid ASC)
+  assert.deepEqual(got, gold.map((r) => [r.w, r.id]));
+  // NOCASE equality: Apple and apple are the same key for this index
+  assert.deepEqual(db.seek('idx_words_nocase', { eq: 'apple' }).map((r) => r[0]), ['Apple', 'apple']);
+  assert.equal(db.seek('idx_words_nocase', {}).pagesRead, 3);
+});
+
+test('collation: DESC NOCASE index reverses the key order and matches sqlite3', () => {
+  const db = openDatabase(load('collation.db'));
+  const ix = db.indexes('words').find((x) => x.name === 'idx_words_nocase_desc');
+  assert.deepEqual(ix.collations, ['NOCASE']);
+  assert.deepEqual(ix.orders, [-1]);
+  const got = db.seek('idx_words_nocase_desc', {});
+  const gold = live('collation.db', 'select w,id from words indexed by idx_words_nocase_desc') ?? golden('collation-nocase-desc.golden.json'); // index order (ties: rowid ASC)
+  assert.deepEqual(got, gold.map((r) => [r.w, r.id]));
+  // bounds are in index order: gte on a DESC column means "at or after in the index" = case-insensitively <=
+  assert.deepEqual(db.seek('idx_words_nocase_desc', { gte: 'banana' }).map((r) => r[0]), ['banana', 'Apple', 'apple']);
+});
+
+test('collation: prefix seek on a NOCASE index is refused; unknown collations fall back to BINARY', () => {
+  const db = openDatabase(load('collation.db'));
+  assert.throws(() => db.seek('idx_words_nocase', { prefix: 'ap' }), /NOCASE cannot use a byte prefix/);
+  assert.equal(comparatorFor('BINARY').compare('a', 'B'), 1); // 'a' (97) > 'B' (66)
+  assert.equal(comparatorFor('NOCASE').compare('A', 'b'), -1);
+  const unknown = comparatorFor('MY_COLLATION');
+  assert.equal(unknown.supported, false);
+  assert.equal(unknown.compare('A', 'b'), compareBinary('A', 'b'));
 });
