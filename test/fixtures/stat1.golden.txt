@@ -1,0 +1,3 @@
+t|idx_t_kind|2000 667
+t|idx_t_name|2000 5
+u|idx_u_a|3 2

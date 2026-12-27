@@ -731,6 +731,7 @@ export function openDatabase(bytes) {
   });
   const indexesFor = (tableName) => indexEntries.filter((x) => x.table === tableName);
   let statsCache = null; // built by analyze(); in-memory only
+  let stat1Cache = null; // read by readSqliteStat1() from a persisted sqlite_stat1 table
   const find = (tableName) => {
     const t = tables.find((x) => x.name === tableName);
     if (!t) throw new SqliteFormatError(`no such table: ${tableName}`);
@@ -821,6 +822,26 @@ export function openDatabase(bytes) {
       return entries;
     },
     /**
+     * Read the persisted `sqlite_stat1` table (written by SQLite's ANALYZE):
+     * rows are { tbl, idx, stat } where stat is a space-separated list whose
+     * first value is the row count and the second is the average number of
+     * rows per distinct key (the rest are per-column prefix averages).
+     * Returns a Map indexName -> { tbl, stat: string, rows, avgPerKey, raw }.
+     */
+    readSqliteStat1() {
+      const t = tables.find((x) => x.name === 'sqlite_stat1');
+      if (!t) return null;
+      const rows = walkTable(bytes, header, t.rootPage).map((r) => r.values);
+      const map = new Map();
+      for (const [tbl, idx, stat] of rows) {
+        if (typeof idx !== 'string' || typeof stat !== 'string') continue;
+        const parts = stat.trim().split(/\s+/).map(Number);
+        map.set(idx, { tbl, stat, rows: parts[0] || 0, avgPerKey: parts[1] || 0, raw: parts });
+      }
+      stat1Cache = map;
+      return map;
+    },
+    /**
      * Build statistics from the real page structure (a full scan): per table
      * row count, per index entry count, distinct leading keys, average rows
      * per distinct key, and a bounded deterministic key sample (equi-depth
@@ -877,11 +898,25 @@ export function openDatabase(bytes) {
           const stats = indexStats(bytes, header, ix.rootPage);
           const hist = statsCache && statsCache.indexes[ix.name] ? statsCache.indexes[ix.name] : null;
           const fromStats = hist ? estimateMatchedFromStats(hist, constraints, ix, stats) : null;
-          const estMatched = fromStats !== null ? fromStats : estimateMatched(stats, constraints, ix);
+          // sqlite_stat1 gives a table-wide average rows-per-key; it is only a
+          // useful match estimate for an equality on a non-unique index.
+          const stat1 = stat1Cache && stat1Cache.get(ix.name) ? stat1Cache.get(ix.name) : null;
+          const hasEqOnly = constraints.eq !== undefined && constraints.eq !== null
+            && constraints.gte === undefined && constraints.gt === undefined && constraints.lt === undefined && constraints.lte === undefined
+            && (constraints.prefix === undefined || constraints.prefix === null);
+          let estMatched; let source;
+          if (stat1 && hasEqOnly && !ix.unique) {
+            estMatched = Math.max(1, Math.round(stat1.avgPerKey));
+            source = 'sqlite_stat1';
+          } else if (fromStats !== null) {
+            estMatched = fromStats; source = 'stats';
+          } else {
+            estMatched = estimateMatched(stats, constraints, ix); source = 'key-rank';
+          }
           const estimatedPagesRead = (stats.height - 1) + Math.max(1, Math.ceil(estMatched / stats.entriesPerLeaf));
           cands.push({
             kind: 'index', name: ix.name, columns: ix.columns.slice(),
-            estimatedPagesRead, estimatedMatched: estMatched, estimateSource: fromStats !== null ? 'stats' : 'key-rank',
+            estimatedPagesRead, estimatedMatched: estMatched, estimateSource: source,
             measuredPagesRead: got.pagesRead, matched: got.length,
             stats: { entries: stats.entries, height: stats.height, entriesPerLeaf: stats.entriesPerLeaf },
           });

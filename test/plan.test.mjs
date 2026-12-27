@@ -233,3 +233,66 @@ test('plan(): range and prefix estimates use the sample, and stats still do not 
   const meas = db.plan('events', { prefix: 'event-01' }, { measured: true });
   for (let i = 1; i < meas.length; i += 1) assert.ok(meas[i - 1].measuredPagesRead <= meas[i].measuredPagesRead);
 });
+
+test('readSqliteStat1(): parses the persisted sqlite_stat1 table (ANALYZE)', () => {
+  const db = openDatabase(load('stat1.db'));
+  const s1 = db.readSqliteStat1();
+  assert.ok(s1 instanceof Map);
+  assert.deepEqual([...s1.keys()].sort(), ['idx_t_kind', 'idx_t_name', 'idx_u_a']);
+  assert.equal(s1.get('idx_t_name').rows, 2000);
+  assert.equal(s1.get('idx_t_name').avgPerKey, 5);
+  assert.equal(s1.get('idx_t_kind').avgPerKey, 667);
+  assert.equal(s1.get('idx_u_a').avgPerKey, 2);
+  assert.equal(s1.get('idx_u_a').tbl, 'u');
+  // golden from sqlite3: tbl|idx|stat
+  const gold = fs.readFileSync(path.join(here, 'fixtures/stat1.golden.txt'), 'utf8').trim().split('\n').map((l) => l.split('|'));
+  for (const [tbl, idx, stat] of gold) {
+    assert.equal(s1.get(idx).tbl, tbl);
+    assert.equal(s1.get(idx).stat, stat);
+  }
+  // a database without sqlite_stat1 returns null
+  const plain = openDatabase(load('indexes.db'));
+  assert.equal(plain.readSqliteStat1(), null);
+});
+
+test('plan(): prefers sqlite_stat1 for equality estimates and records the source', () => {
+  const db = openDatabase(load('stat1.db'));
+  db.readSqliteStat1();
+  const p = db.plan('t', { eq: 'name-5' }).find((c) => c.name === 'idx_t_name');
+  assert.equal(p.estimateSource, 'sqlite_stat1');
+  assert.equal(p.estimatedMatched, 5); // avg rows per key from stat1
+  assert.equal(p.matched, 5); // measured descent agrees here
+  // range/prefix still use the analyze() sample (stat1's average is equality-only)
+  db.analyze();
+  const r = db.plan('t', { prefix: 'name-1' }).find((c) => c.name === 'idx_t_name');
+  assert.equal(r.estimateSource, 'stats');
+  assert.ok(r.estimatedMatched >= 1);
+  // without stats and without stat1, the key-rank fallback is recorded
+  const plain = openDatabase(load('indexes.db'));
+  assert.equal(plain.plan('items', { eq: 'banana' })[0].estimateSource, 'key-rank');
+});
+
+test('plan(): sqlite_stat1 agreement with sqlite3 EQP on the stat1 fixture', () => {
+  const db = openDatabase(load('stat1.db'));
+  db.readSqliteStat1();
+  const a = db.plan('t', { eq: 'name-5' })[0].name;
+  const b = db.plan('t', { eq: 'a' })[0].name;
+  const eqp = (sql) => {
+    try {
+      const out = execFileSync('sqlite3', [path.join(here, 'fixtures/stat1.db'), `explain query plan ${sql}`], { encoding: 'utf8' });
+      const m = /USING (?:COVERING )?INDEX (\S+)/.exec(out);
+      return m ? m[1] : null;
+    } catch { return undefined; }
+  };
+  const qa = eqp("select * from t where name = 'name-5'");
+  const qb = eqp("select * from t where kind = 'a'");
+  if (qa !== undefined) {
+    assert.equal(a, qa);
+    assert.equal(b, qb);
+  }
+  // estimate vs measured on the stat1 fixture, recorded
+  const kind = db.plan('t', { eq: 'a' }).find((c) => c.name === 'idx_t_kind');
+  assert.equal(kind.estimateSource, 'sqlite_stat1');
+  assert.equal(kind.estimatedMatched, 667); // stat1 avg
+  assert.equal(kind.matched, 400); // real rows for kind='a'
+});
