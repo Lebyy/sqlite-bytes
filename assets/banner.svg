@@ -13,5 +13,5 @@
   </g>
   <text x="64" y="118" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="60" font-weight="700" fill="url(#ink)">sqlite-bytes</text>
   <text x="66" y="164" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22" fill="#cfe6ff">read .db files in plain JavaScript — no wasm, no native addon</text>
-  <text x="66" y="206" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="18" fill="#8fa8c8">header · B-trees · records · overflow chains · column names · WITHOUT ROWID · indexes · 36 tests vs sqlite3</text>
+  <text x="66" y="206" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="18" fill="#8fa8c8">header · B-trees · records · overflow chains · column names · WITHOUT ROWID · indexes · seek · 43 tests vs sqlite3</text>
 </svg>

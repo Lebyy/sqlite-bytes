@@ -283,13 +283,16 @@ export function parseCreateIndex(sql) {
   if (!isPunct(tokens[i], '(')) throw new SqlParseError('CREATE INDEX without a column list');
   const close = skipParens(tokens, i) - 1;
   const columns = [];
+  const orders = [];
   for (const part of splitTopLevel(tokens.slice(i + 1, close))) {
     if (part.length === 0) throw new SqlParseError('empty index column');
     if (isName(part[0]) && (part.length === 1 || isWord(part[1], 'COLLATE') || isWord(part[1], 'ASC') || isWord(part[1], 'DESC'))) {
       columns.push(part[0].value);
+      orders.push(part.some((t) => isWord(t, 'DESC')) ? -1 : 1);
     } else {
       // expression index: keep the prefix text as a readable placeholder
       columns.push(part.map((t) => t.value).join(''));
+      orders.push(part.some((t) => isWord(t, 'DESC')) ? -1 : 1);
     }
   }
   let where = null;
@@ -298,7 +301,7 @@ export function parseCreateIndex(sql) {
     const rest = tokens.slice(close + 1 + w + 1);
     where = rest.map((t) => (t.type === 'string' ? `'${t.value}'` : t.value)).join(' ');
   }
-  return { name, table: tbl.name, columns, unique, where };
+  return { name, table: tbl.name, columns, orders, unique, where };
 }
 
 /** Column lists for table-level / column-level UNIQUE constraints, for auto-indexes. */

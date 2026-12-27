@@ -1,0 +1,83 @@
+// Slice 7: range/prefix seek over the index API, compared with sqlite3.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { openDatabase, SqliteFormatError } from '../src/sqlite.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const load = (name) => new Uint8Array(fs.readFileSync(path.join(here, 'fixtures', name)));
+const golden = (name) => JSON.parse(fs.readFileSync(path.join(here, 'fixtures', name), 'utf8'));
+const live = (db, sql) => {
+  try {
+    const out = execFileSync('sqlite3', ['-json', path.join(here, 'fixtures', db), sql], { encoding: 'utf8' }).trim();
+    if (out) return JSON.parse(out);
+  } catch { /* no sqlite3 on PATH */ }
+  return null;
+};
+
+test('seek: an equality on a TEXT index returns that one entry (key + rowid)', () => {
+  const db = openDatabase(load('indexes.db'));
+  assert.deepEqual(db.seek('idx_items_name', { eq: 'banana' }), [['banana', 2]]);
+  assert.deepEqual(db.seek('idx_items_name', { eq: 'missing' }), []);
+  // unique index
+  assert.deepEqual(db.seek('idx_items_sku', { eq: 'C3' }), [['C3', 3]]);
+});
+
+test('seek: gte/lt range over a TEXT index spans multiple leaf pages and matches sqlite3', () => {
+  const db = openDatabase(load('seek.db'));
+  // fixture really has several 0x0a leaves and a 0x02 interior
+  const types = new Set();
+  for (let p = 1; p <= db.header.pageCount; p += 1) types.add(load('seek.db')[(p - 1) * db.header.pageSize]);
+  assert.ok(types.has(0x0a) && types.has(0x02));
+  const got = db.seek('idx_events_name', { gte: 'event-0100', lt: 'event-0110' });
+  const gold = live('seek.db', "select name, id from events where name >= 'event-0100' and name < 'event-0110' order by name") ?? golden('seek-range.golden.json');
+  assert.deepEqual(got, gold.map((r) => [r.name, r.id]));
+  assert.equal(got.length, 10);
+  // and it is in key order across the whole index
+  const all = db.indexEntries('idx_events_name').map((r) => r[0]);
+  assert.deepEqual(all, all.slice().sort());
+});
+
+test('seek: prefix on a TEXT index matches sqlite3 LIKE prefix and spans pages', () => {
+  const db = openDatabase(load('seek.db'));
+  const got = db.seek('idx_events_name', { prefix: 'event-05' });
+  const gold = live('seek.db', "select name, id from events where name like 'event-05%' order by name") ?? golden('seek-prefix.golden.json');
+  assert.deepEqual(got, gold.map((r) => [r.name, r.id]));
+  assert.equal(got.length, 100);
+});
+
+test('seek: bounds honour a DESC index column', () => {
+  const db = openDatabase(load('seek.db'));
+  const ix = db.indexes('events').find((x) => x.name === 'idx_events_ts');
+  assert.deepEqual(ix.orders, [-1]);
+  // ts DESC: entries run 1600 .. 1001. Bounds are in *index* order, so
+  // `gte: 1050` on a DESC column means ts <= 1050.
+  const got = db.seek('idx_events_ts', { gte: 1050 });
+  const gold = live('seek.db', 'select ts, id from events where ts <= 1050 order by ts desc') ?? golden('seek-desc.golden.json');
+  assert.deepEqual(got, gold.map((r) => [r.ts, r.id]));
+});
+
+test('seek: composite index bounds compare per column in declared order', () => {
+  const db = openDatabase(load('indexes.db'));
+  // idx_multi_xy is (x ASC, y DESC): entries are [m,n,3], [p,r,2], [p,q,1]
+  assert.deepEqual(db.seek('idx_multi_xy', { eq: ['p'] }), [['p', 'r', 2], ['p', 'q', 1]]);
+  assert.deepEqual(db.seek('idx_multi_xy', { gte: ['p'] }), [['p', 'r', 2], ['p', 'q', 1]]);
+  // gte ['p','r'] is the first p entry; lt ['p','q'] stops before it (y DESC)
+  assert.deepEqual(db.seek('idx_multi_xy', { gte: ['p', 'r'], lt: ['p', 'q'] }), [['p', 'r', 2]]);
+});
+
+test('seek: errors are explicit', () => {
+  const db = openDatabase(load('indexes.db'));
+  assert.throws(() => db.seek('nope', { eq: 1 }), SqliteFormatError);
+  assert.throws(() => db.seek('idx_items_name', { prefix: 12 }), /prefix must be a string/);
+  const desc = openDatabase(load('seek.db'));
+  assert.throws(() => desc.seek('idx_events_ts', { prefix: '1' }), /ASC leading column/);
+});
+
+test('seek: no bounds returns every entry in index order', () => {
+  const db = openDatabase(load('indexes.db'));
+  assert.deepEqual(db.seek('idx_items_name', {}), db.indexEntries('idx_items_name'));
+});

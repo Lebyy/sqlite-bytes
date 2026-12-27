@@ -74,7 +74,7 @@ test('indexEntries(): unknown index; a WITHOUT ROWID table is its own index (no 
 });
 
 test('parseCreateIndex: UNIQUE, IF NOT EXISTS, collation/order, expression, partial WHERE', () => {
-  assert.deepEqual(parseCreateIndex('CREATE INDEX idx ON t(a)'), { name: 'idx', table: 't', columns: ['a'], unique: false, where: null });
+  assert.deepEqual(parseCreateIndex('CREATE INDEX idx ON t(a)'), { name: 'idx', table: 't', columns: ['a'], orders: [1], unique: false, where: null });
   assert.equal(parseCreateIndex('CREATE UNIQUE INDEX IF NOT EXISTS "u" ON "t"(a COLLATE NOCASE DESC)').unique, true);
   assert.deepEqual(parseCreateIndex('CREATE INDEX i ON t(a, b) WHERE a > 1 AND b IS NOT NULL').where, 'a > 1 AND b IS NOT NULL');
   assert.deepEqual(parseCreateIndex('CREATE INDEX e ON t(lower(a))').columns, ['lower(a)']);

@@ -271,6 +271,29 @@ export function tableShape(table) {
   return { ...shape, name: table.name, virtual: false, tablePk };
 }
 
+/** SQLite's cross-type ordering: NULL < numbers < text < blobs. */
+function compareValues(a, b) {
+  const rank = (v) => (v === null || v === undefined ? 0 : typeof v === 'number' || typeof v === 'bigint' ? 1 : v instanceof Uint8Array ? 3 : 2);
+  const ra = rank(a); const rb = rank(b);
+  if (ra !== rb) return ra < rb ? -1 : 1;
+  if (ra === 0) return 0;
+  if (ra === 1) return Number(a) < Number(b) ? -1 : Number(a) > Number(b) ? 1 : 0;
+  if (ra === 2) return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
+  const x = a; const y = b;
+  for (let i = 0; i < Math.min(x.length, y.length); i += 1) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
+  return x.length < y.length ? -1 : x.length > y.length ? 1 : 0;
+}
+
+/** Compare an index entry against a key (scalar or array) using the index's orders. */
+function compareEntry(entry, key, orders) {
+  const ks = Array.isArray(key) ? key : [key];
+  for (let i = 0; i < ks.length; i += 1) {
+    const c = compareValues(entry[i], ks[i]) * (orders[i] ?? 1);
+    if (c !== 0) return c;
+  }
+  return 0;
+}
+
 /** Open a database file buffer: { header, tables }. */
 export function openDatabase(bytes) {
   const header = readHeader(bytes);
@@ -294,7 +317,7 @@ export function openDatabase(bytes) {
   const autoIndexes = tables.map((t) => ({ table: t, cols: t.shape ? uniqueConstraints(t.shape) : [] }));
   const indexEntries = entries.filter((e) => e.type === 'index').map((e) => {
     const table = tables.find((t) => t.name === e.tableName) || null;
-    let columns = null; let unique = false; let where = null; let auto = false; let parseError = null;
+    let columns = null; let orders = null; let unique = false; let where = null; let auto = false; let parseError = null;
     if (e.sql === null || e.sql === undefined) {
       auto = true;
       // derive the ordinal from the auto-index name: sqlite_autoindex_<table>_<n>
@@ -302,16 +325,17 @@ export function openDatabase(bytes) {
       const n = m ? Number(m[2]) : 1;
       const rec = autoIndexes.find((a) => a.table.name === e.tableName);
       if (rec && rec.cols[n - 1]) columns = rec.cols[n - 1].slice();
+      if (columns) orders = columns.map(() => 1);
       unique = true;
     } else {
       try {
         const parsed = parseCreateIndex(e.sql);
-        columns = parsed.columns; unique = parsed.unique; where = parsed.where;
+        columns = parsed.columns; orders = parsed.orders; unique = parsed.unique; where = parsed.where;
       } catch (err) {
         parseError = err.message;
       }
     }
-    return { ...e, table: e.tableName, columns, unique, where, auto, parseError, rootPage: e.rootPage };
+    return { ...e, table: e.tableName, columns, orders, unique, where, auto, parseError, rootPage: e.rootPage };
   });
   const indexesFor = (tableName) => indexEntries.filter((x) => x.table === tableName);
   const find = (tableName) => {
@@ -353,13 +377,44 @@ export function openDatabase(bytes) {
       });
     },
     /**
+     * Range / prefix seek over a secondary index. Returns entries in index key
+     * order (the order the B-tree stores them) — it walks the whole index and
+     * filters, so it is O(entries), not a real B-tree seek.
+     *   eq     value (or array) the leading columns must equal
+     *   gte    lower bound, inclusive (scalar or array, compared per column)
+     *   lt     upper bound, exclusive (scalar or array)
+     *   prefix string prefix of the leading TEXT column
+     * Bounds honour the index's declared ASC/DESC order.
+     */
+    seek(indexName, { eq, gte, lt, prefix } = {}) {
+      const ix = indexEntries.find((x) => x.name === indexName);
+      if (!ix) throw new SqliteFormatError(`no such index: ${indexName}`);
+      if (!ix.rootPage) throw new SqliteFormatError(`index ${indexName} has no root page`);
+      const orders = ix.orders || (ix.columns ? ix.columns.map(() => 1) : null);
+      if (!ix.columns || !orders) throw new SqliteFormatError(`index ${indexName} has no parsed columns`);
+      if (prefix !== undefined && prefix !== null) {
+        if (typeof prefix !== 'string') throw new SqliteFormatError('prefix must be a string');
+        if (orders[0] === -1) throw new SqliteFormatError('prefix seek needs an ASC leading column');
+      }
+      const all = walkIndex(bytes, header, ix.rootPage);
+      return all.filter((entry) => {
+        if (eq !== undefined && eq !== null && compareEntry(entry, eq, orders) !== 0) return false;
+        if (gte !== undefined && gte !== null && compareEntry(entry, gte, orders) < 0) return false;
+        if (lt !== undefined && lt !== null && compareEntry(entry, lt, orders) >= 0) return false;
+        if (prefix !== undefined && prefix !== null) {
+          if (typeof entry[0] !== 'string' || !entry[0].startsWith(prefix)) return false;
+        }
+        return true;
+      });
+    },
+    /**
      * Secondary indexes of `table` (or all): name, table, root page, columns,
      * unique, partial WHERE text, and `auto` for SQLite's automatic indexes.
      */
     indexes(tableName) {
-      if (tableName === undefined) return indexEntries.map(({ name, table, rootPage, columns, unique, where, auto }) => ({ name, table, rootPage, columns, unique, where, auto }));
+      if (tableName === undefined) return indexEntries.map(({ name, table, rootPage, columns, orders, unique, where, auto }) => ({ name, table, rootPage, columns, orders, unique, where, auto }));
       find(tableName);
-      return indexesFor(tableName).map(({ name, table, rootPage, columns, unique, where, auto }) => ({ name, table, rootPage, columns, unique, where, auto }));
+      return indexesFor(tableName).map(({ name, table, rootPage, columns, orders, unique, where, auto }) => ({ name, table, rootPage, columns, orders, unique, where, auto }));
     },
     /**
      * Raw index entries of `indexName` in key order. Each is an array of
