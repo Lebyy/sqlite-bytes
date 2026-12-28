@@ -966,7 +966,28 @@ export function openDatabase(bytes) {
      *   prefix string prefix of the leading TEXT column
      * Bounds honour the index's declared ASC/DESC order.
      */
-    seek(indexName, { eq, gte, gt, lt, lte, prefix, col2, col3 } = {}) {
+    seek(indexName, { eq, eqAny, gte, gt, lt, lte, prefix, col2, col3 } = {}) {
+      // OR of equalities on the leading column: one descent per value, the
+      // entries concatenated and deduped by full entry (same row cannot be
+      // returned twice for two different leading values, but a self-join style
+      // duplicate is still removed). Estimates are summed by the caller.
+      if (Array.isArray(eqAny) && eqAny.length > 0) {
+        const out = []; const seen = new Set();
+        let pagesRead = 0; let visited = 0; let skipped = 0;
+        for (const e of eqAny) {
+          const got = this.seek(indexName, { eq: e, gte, gt, lt, lte, prefix, col2, col3 });
+          pagesRead += got.pagesRead; visited += got.visited; skipped += got.skipped;
+          for (const r of got) {
+            const k = r.map((v) => (v instanceof Uint8Array ? `b:${v.join(',')}` : String(v))).join('\u0000');
+            if (seen.has(k)) continue;
+            seen.add(k); out.push(r);
+          }
+        }
+        Object.defineProperty(out, 'pagesRead', { value: pagesRead, enumerable: false });
+        Object.defineProperty(out, 'visited', { value: visited, enumerable: false });
+        Object.defineProperty(out, 'skipped', { value: skipped, enumerable: false });
+        return out;
+      }
       const ix = indexEntries.find((x) => x.name === indexName);
       if (!ix) throw new SqliteFormatError(`no such index: ${indexName}`);
       if (!ix.rootPage) throw new SqliteFormatError(`index ${indexName} has no root page`);
@@ -1196,7 +1217,7 @@ export function openDatabase(bytes) {
           if (ix.orders[0] === -1) continue;
           if (!comparatorFor(ix.collations && ix.collations[0]).prefixSafe) continue;
         }
-        if (constraints.eq === undefined && constraints.gte === undefined && constraints.gt === undefined
+        if (constraints.eq === undefined && constraints.eqAny === undefined && constraints.gte === undefined && constraints.gt === undefined
             && constraints.lt === undefined && constraints.lte === undefined && (constraints.prefix === undefined || constraints.prefix === null)
             && constraints.col2 === undefined && constraints.col3 === undefined) continue;
         if (constraints.col2 !== undefined && ix.columns.length < 2) continue;
@@ -1395,6 +1416,18 @@ export function openDatabase(bytes) {
           } else {
             estMatched = estimateMatched(stats, constraints, ix); source = 'key-rank';
           }
+          if (Array.isArray(constraints.eqAny) && constraints.eqAny.length > 0) {
+            // OR of equalities: the estimate is the sum of the per-value
+            // estimates (each value is a separate descent; the rows are
+            // deduped by seek, the estimates add up linearly).
+            let sum = 0;
+            for (const e of constraints.eqAny) {
+              const sub = this.plan(tableName, { ...constraints, eqAny: undefined, eq: e })[0];
+              if (sub && sub.kind === 'index' && sub.name === ix.name) sum += sub.estimatedMatched;
+            }
+            estMatched = sum;
+            source = 'stats';
+          }
           const estimatedPagesRead = (stats.height - 1) + Math.max(1, Math.ceil(estMatched / stats.entriesPerLeaf));
           const cand = {
             kind: 'index', name: ix.name, columns: ix.columns.slice(),
@@ -1402,7 +1435,17 @@ export function openDatabase(bytes) {
             measuredPagesRead: got.pagesRead, matched: got.length,
             stats: { entries: stats.entries, height: stats.height, entriesPerLeaf: stats.entriesPerLeaf },
           };
-          if (deadEnd) { cand.deadEnd = true; deadEnds.push(cand); } else cands.push(cand);
+          if (deadEnd) {
+            // the descent itself measured 0 rows: that is the answer, so the
+            // estimate is 0 too (slice 32 left the histogram chain's number
+            // standing — comp6 said 2 where the truth is 0). Keep the chain's
+            // figure as `chainEstimate` so the gap stays visible.
+            cand.deadEnd = true;
+            cand.chainEstimate = estMatched;
+            cand.estimatedMatched = 0;
+            cand.estimatedPagesRead = (stats.height - 1) + 1;
+            deadEnds.push(cand);
+          } else cands.push(cand);
         } catch { /* cannot serve these constraints */ }
       }
       if (t.rowidAlias !== -1 && typeof constraints.eq === 'number') {

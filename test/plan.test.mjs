@@ -560,10 +560,15 @@ test('tuple histograms: per-column equi-depth buckets change an estimate vs the 
   const q0 = db.plan('m', { eq: ['g3'], gte: 'k000', lt: 'k010' })[0];
   assert.equal(q0.matched, 6);
   assert.equal(q0.estimatedMatched, 8);
-  // a bucket-only range where the sample has zero tuples still gets an
-  // estimate from the histogram instead of a 0/1
+  // a bucket-only range where the sample has zero tuples still gets a chain
+  // estimate from the histogram instead of a 0/1 — but the descent itself
+  // returns 0 rows, so since slice 33 the reported estimate is 0 and the
+  // chain's figure stays visible as `chainEstimate`.
   const q = db.plan('m', { eq: ['g3'], gte: 'k146', lt: 'k147' })[0];
-  assert.ok(q === undefined || q.estimatedMatched >= 1);
+  assert.equal(q.matched, 0);
+  assert.equal(q.deadEnd, true);
+  assert.equal(q.estimatedMatched, 0);
+  assert.ok(q.chainEstimate >= 1, 'the histogram chain still says >= 1, recorded');
 });
 
 test('histogram fractions count sample order statistics instead of interpolating a non-linear rank', () => {
@@ -581,9 +586,12 @@ test('histogram fractions count sample order statistics instead of interpolating
   assert.ok(real / vals.length < 0.09, 'the interpolated fraction claimed 56.4/460 = 0.123');
 
   // the interpolated path is still the fallback for a range the sample misses
-  // entirely: [k146, k147) has no sample tuple but must still estimate >= 1
+  // entirely: [k146, k147) has no sample tuple, the chain says >= 1, and the
+  // 0-row descent reports 0 (chainEstimate keeps the chain's number).
   const q = db.plan('m', { eq: ['g3'], gte: 'k146', lt: 'k147' })[0];
-  assert.ok(q === undefined || q.estimatedMatched >= 1);
+  assert.equal(q.matched, 0);
+  assert.equal(q.estimatedMatched, 0);
+  assert.ok(q.chainEstimate >= 1);
 
   // and a range that IS covered lands on the measured count
   const p = db.plan('m', { eq: ['g3'], gte: 'k140', lt: 'k150' })[0];
@@ -786,7 +794,10 @@ test('slice 32: a descent that returns 0 rows is still a plan, not a missing pla
   const p = plan[0];
   assert.equal(p.deadEnd, true);
   assert.equal(p.matched, 0);
-  assert.equal(p.estimatedMatched, 2, 'the histogram chain says 2 for an empty intersection');
+  // slice 33: the descent measured 0 rows, so the estimate is 0 too; the
+  // chain's 2 stays visible as chainEstimate.
+  assert.equal(p.estimatedMatched, 0, 'a 0-row descent estimates 0');
+  assert.equal(p.chainEstimate, 2, 'the histogram chain said 2 for this empty intersection');
   assert.equal(p.estimateSource, 'stats');
   assert.ok(p.estimatedPagesRead >= 1 && p.measuredPagesRead >= 1);
 
@@ -844,4 +855,53 @@ test('slice 32: seek() does not over-include the col1 upper boundary when a col3
     });
     assert.equal(got.length, brute.length, JSON.stringify(cons));
   }
+});
+
+test('slice 33: eqAny is an OR of equalities — two descents, summed estimate, deduped rows', () => {
+  // comp.db idx_m_ab: g3 and g5 are 90 rows each; their union is 180.
+  const db = openDatabase(load('comp.db'));
+  db.analyze();
+  const a = db.seek('idx_m_ab', { eq: ['g3'] });
+  const b = db.seek('idx_m_ab', { eq: ['g5'] });
+  assert.equal(a.length, 90);
+  assert.equal(b.length, 90);
+  const u = db.seek('idx_m_ab', { eqAny: [['g3'], ['g5']] });
+  assert.equal(u.length, 180, 'the union is the two sets, no duplicates');
+  assert.equal(u.pagesRead, a.pagesRead + b.pagesRead, 'two descents, pages summed');
+  // dedupe: the same value twice must not double the rows
+  const dup = db.seek('idx_m_ab', { eqAny: [['g3'], ['g3']] });
+  assert.equal(dup.length, 90);
+
+  // the estimate is the sum of the per-value estimates: 90 + 90
+  const p = db.plan('m', { eqAny: [['g3'], ['g5']] })[0];
+  assert.equal(p.name, 'idx_m_ab');
+  assert.equal(p.estimatedMatched, 180);
+  assert.equal(p.matched, 180);
+  assert.equal(p.estimateSource, 'stats');
+  const three = db.plan('m', { eqAny: [['g3'], ['g5'], ['g7']] })[0];
+  assert.equal(three.estimatedMatched, 270);
+  assert.equal(three.matched, 270);
+  // an eqAny combined with a range on the next column still works
+  const r = db.plan('m', { eqAny: [['g3']], gte: 'k020', lt: 'k030' })[0];
+  assert.equal(r.estimatedMatched, 6);
+  assert.equal(r.matched, 6);
+  // a single value behaves like a plain eq
+  const one = db.plan('m', { eqAny: [['g3']] })[0];
+  assert.equal(one.estimatedMatched, 90);
+  assert.equal(one.matched, 90);
+});
+
+test('slice 33: a dead-end candidate estimates 0 and keeps the chain figure visible', () => {
+  const db = openDatabase(load('comp6.db'));
+  db.analyze();
+  const p = db.plan('t', { eq: ['g599'], gte: 'k07', col3: { gte: 'v10' } })[0];
+  assert.equal(p.deadEnd, true);
+  assert.equal(p.matched, 0);
+  assert.equal(p.estimatedMatched, 0, 'the descent measured 0 rows, so the estimate is 0');
+  assert.equal(p.chainEstimate, 2, 'the histogram chain said 2 — kept visible, not hidden');
+  assert.ok(p.estimatedPagesRead >= 1 && p.measuredPagesRead >= 1);
+  // a real candidate keeps its nonzero estimate
+  const ok = db.plan('t', { eq: ['g000'], gte: 'k00', col3: { gte: 'v00' } })[0];
+  assert.ok(!ok.deadEnd && ok.matched > 0 && ok.estimatedMatched > 0);
+  assert.equal(ok.chainEstimate, undefined);
 });
