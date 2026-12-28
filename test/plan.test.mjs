@@ -1428,3 +1428,127 @@ test('slice 40: union measuredPagesRead is the SUM of branch descents, not disti
   assert.equal(three.matched, 2);
   assert.equal(three.measuredPagesRead, 3, 'three distinct roots; distinct = 3');
 });
+
+test('slice 41: dead-end-only anyOf returns no rows (probe 8 shapes × 4 tables, 0 wrong)', () => {
+  // The recorded fallback: a dead-end-ONLY anyOf (no live branch) returns the
+  // dead-end candidates (matched 0) rather than an empty union. Probe: 8
+  // shapes × 4 tables — eq/eq, eq/eq reversed, 3 eqs, duplicate eq, rowid
+  // value, rowid reversed, eq+range, range+eq — every branch dead by
+  // construction, brute force 0, plan matched 0 everywhere. No code changed.
+  const shapes = [
+    { anyOf: [{ eq: ['NOPE'] }, { gte: 'zzz', lt: 'zzzz' }] },
+    { anyOf: [{ gte: 'zzz', lt: 'zzzz' }, { eq: ['NOPE'] }] },
+    { anyOf: [{ eq: ['NOPE'] }, { eq: ['NOPE2'] }, { eq: ['NOPE3'] }] },
+    { anyOf: [{ eq: ['NOPE'] }, { eq: ['NOPE'] }] },
+    { anyOf: [{ eq: 999999 }, { eq: ['NOPE'] }] },
+    { anyOf: [{ eq: ['NOPE'] }, { eq: 999999 }] },
+    { anyOf: [{ eq: ['NOPE'] }, { gte: 'zzz' }] },
+    { anyOf: [{ eq: ['NOPE'] }, { lt: '!!!' }] },
+  ];
+  let cases = 0; let rowidOnlyCases = 0;
+  for (const [file, table] of [['wr2.db', 'w'], ['indexes.db', 'items'], ['comp.db', 'm'], ['comp3.db', 't']]) {
+    const db = openDatabase(load(file));
+    db.analyze();
+    for (const cons of shapes) {
+      const p = db.plan(table, cons);
+      const best = p.length ? Math.max(0, ...p.map((c) => c.matched)) : 0;
+      assert.equal(best, 0, `${file} ${JSON.stringify(cons)}`);
+      // the candidates surfaced are dead ends, not a union with rows.
+      // Observation: on rowid tables the shape {eq: 999999, eq: 'NOPE'}
+      // DOES form a union of `rowid + idx_...` with matched 0 and est 1
+      // (the rowid branch always estimates 1 — the recorded upper bound).
+      // Rows are still 0; the estimate is loose, not wrong.
+      assert.equal(p.every((c) => c.matched === 0), true);
+      const rowidUnion = p.some((c) => c.kind === 'union');
+      if (rowidUnion) {
+        assert.equal(p[0].matched, 0);
+        assert.equal(p[0].estimatedMatched, 1, 'rowid branch always estimates 1');
+        assert.equal(p[0].name.includes('rowid'), true);
+        rowidOnlyCases += 1;
+      } else {
+        assert.equal(p.every((c) => c.estimatedMatched === 0), true);
+      }
+      cases += 1;
+    }
+  }
+  assert.equal(cases, 32);
+  assert.equal(rowidOnlyCases, 6, '3 rowid tables × the two {eq: 999999} orders');
+  // the named shape: both branches dead on wr2 → no union, dead-end candidates
+  const db = openDatabase(load('wr2.db'));
+  db.analyze();
+  const p = db.plan('w', { anyOf: [{ eq: ['NOPE'] }, { eq: ['x1'] }] });
+  assert.equal(p[0].kind, 'union'); // x1 is live, so this one IS a union
+  assert.equal(p[0].matched, 1);
+  const d = db.plan('w', { anyOf: [{ eq: ['NOPE'] }, { eq: ['NOPE2'] }] });
+  assert.equal(d.some((c) => c.kind === 'union'), false);
+  assert.equal(d.every((c) => c.deadEnd === true && c.matched === 0), true);
+});
+
+test('slice 41: a dead branch matching only a non-indexed column is still dead (probe 64 cases, 0 wrong)', () => {
+  // wr2 column c and indexes.db column price are not indexed. A value that
+  // exists only there matches nothing under positional eq semantics; a probe
+  // treating eq as "any column" reported 8 of 40 wrong per table — artifact.
+  // With the positional brute force: 32 cases per table, 0 wrong, in both
+  // orders, and the value alone returns matched 0.
+  let cases = 0;
+  for (const [file, table, nonIdxCol] of [['wr2.db', 'w', 'c'], ['indexes.db', 'items', 'price']]) {
+    const db = openDatabase(load(file));
+    db.analyze();
+    const rows = db.rows(table);
+    const cols = db.tables.find((t) => t.name === table).columns;
+    const ix = db.indexes().filter((i) => i.table === table && !i.partial)[0];
+    const leadCol = cols.indexOf(ix.columns[0]);
+    const leadVals = [...new Set(rows.map((r) => r[leadCol]))].slice(0, 4);
+    const nonIdxVals = [...new Set(rows.map((r) => r[cols.indexOf(nonIdxCol)]))].slice(0, 4);
+    for (const nv of nonIdxVals) {
+      // alone: matches nothing
+      const solo = db.plan(table, { eq: [nv] });
+      assert.equal(solo.length ? Math.max(0, ...solo.map((c) => c.matched)) : 0, 0, `${file} eq:${nv}`);
+      for (const lv of leadVals) for (const order of [0, 1]) {
+        const cons = order === 0 ? { anyOf: [{ eq: [nv] }, { eq: [lv] }] } : { anyOf: [{ eq: [lv] }, { eq: [nv] }] };
+        const want = rows.filter((r) => r[leadCol] === lv).length;
+        const p = db.plan(table, cons);
+        const got = p.length ? Math.max(0, ...p.map((c) => c.matched)) : 0;
+        assert.equal(got, want, `${file} ${JSON.stringify(cons)}`);
+        cases += 1;
+      }
+    }
+  }
+  assert.equal(cases, 64, '2 tables × 4 non-indexed × 4 leading × 2 orders');
+});
+
+test('slice 41: a same-index anyOf stays out of the union gate by construction — and rows/estimates are right', () => {
+  // `new Set(picks.map(p => p.ix)).size > 1` is the gate: two branches on
+  // the same index keep the single-index shape (slice 35). Probe: two
+  // leading-column values on one index, both orders, 4 values × 4 × 2 per
+  // table — rows equal brute force, estimate equals the matched count
+  // (each branch is an exact equality, so the sum is exact), and no
+  // candidate is kind 'union'. 5 tables × 32 = 160 cases, 0 wrong.
+  let cases = 0;
+  for (const [file, table] of [['wr2.db', 'w'], ['indexes.db', 'items'], ['comp.db', 'm'], ['comp3.db', 't'], ['comp5.db', 't']]) {
+    const db = openDatabase(load(file));
+    db.analyze();
+    const rows = db.rows(table);
+    const cols = db.tables.find((t) => t.name === table).columns;
+    const ix = db.indexes().filter((i) => i.table === table && !i.partial)[0];
+    const leadCol = cols.indexOf(ix.columns[0]);
+    const leadVals = [...new Set(rows.map((r) => r[leadCol]))];
+    const pick = leadVals.filter((_, i) => i % Math.max(1, Math.floor(leadVals.length / 4)) === 0).slice(0, 4);
+    for (const v of pick) for (const v2 of pick) for (const order of [0, 1]) {
+      const cons = order === 0 ? { anyOf: [{ eq: [v] }, { eq: [v2] }] } : { anyOf: [{ eq: [v2] }, { eq: [v] }] };
+      const want = rows.filter((r) => r[leadCol] === v || r[leadCol] === v2).length;
+      const p = db.plan(table, cons);
+      const got = p.length ? Math.max(0, ...p.map((c) => c.matched)) : 0;
+      assert.equal(got, want, `${file} ${JSON.stringify(cons)}`);
+      assert.equal(p.some((c) => c.kind === 'union'), false, 'same-index anyOf is not a union');
+      assert.equal(p[0].kind, 'index');
+      // estimate equals matched for two DISTINCT values; the duplicate case
+      // (v === v2) sums the branch twice (comp.db: eq:['g3'] OR eq:['g3']
+      // → matched 90, est 180) — the recorded overlap upper bound, not tuned.
+      if (v === v2) assert.equal(p[0].estimatedMatched, 2 * want, 'duplicate branch sums twice');
+      else assert.equal(p[0].estimatedMatched, want, 'exact equality sum on one index');
+      cases += 1;
+    }
+  }
+  assert.equal(cases, 160);
+});
