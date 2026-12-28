@@ -1264,9 +1264,13 @@ export function openDatabase(bytes) {
         const picks = [];
         for (const br of constraints.anyOf) {
           const sub = this.plan(tableName, br);
-          const best = sub.find((c) => c.kind === 'index' && !c.deadEnd);
+          // a branch may be a plain index equality/range OR a rowid equality
+          // (`eq: 1` is the rowid alias, not an index column) — a rowid branch
+          // mixed with an index branch is still a union, and the gate used to
+          // reject it (probe: `rowid=1 OR sku='B2'` returned 1 row vs brute 2).
+          const best = sub.find((c) => (c.kind === 'index' || c.kind === 'rowid') && !c.deadEnd);
           if (!best) { picks.length = 0; break; }
-          picks.push({ ix: best.name, br, est: best.estimatedMatched, estPages: best.estimatedPagesRead });
+          picks.push({ ix: best.name, kind: best.kind, br, est: best.estimatedMatched, estPages: best.estimatedPagesRead });
         }
         if (picks.length === constraints.anyOf.length && new Set(picks.map((p) => p.ix)).size > 1) crossIndex = picks;
       }
@@ -1274,6 +1278,18 @@ export function openDatabase(bytes) {
         const out = new Set(); let pagesRead = 0; let visited = 0; let skipped = 0;
         let estMatched = 0; let estPages = 0; const parts = [];
         for (const pk of crossIndex) {
+          if (pk.kind === 'rowid') {
+            // a rowid branch: the row exists or it does not (the table scan
+            // is the honest check; the single-row candidate assumes 1).
+            const exists = this.rowids(tableName).includes(pk.br.eq);
+            const got = exists ? 1 : 0;
+            const rp = exists ? countTablePages(bytes, header, t.rootPage, pk.br.eq, pk.br.eq) : 0;
+            pagesRead += rp; visited += exists ? 1 : 0;
+            estMatched += pk.est; estPages += pk.estPages;
+            parts.push({ index: 'rowid', matched: got, estimatedMatched: pk.est });
+            if (exists) out.add(String(pk.br.eq));
+            continue;
+          }
           const got = this.seek(pk.ix, pk.br);
           pagesRead += got.pagesRead; visited += got.visited; skipped += got.skipped;
           estMatched += pk.est; estPages += pk.estPages;
@@ -1286,10 +1302,16 @@ export function openDatabase(bytes) {
           }
         }
         const matched = out.size;
-        const stats = indexStats(bytes, header, (indexesFor(tableName).find((x) => x.name === crossIndex[0].ix)).rootPage);
+        const firstIx = crossIndex.find((p) => p.kind === 'index');
+        const stats = firstIx
+          ? indexStats(bytes, header, (indexesFor(tableName).find((x) => x.name === firstIx.ix)).rootPage)
+          : tableStats(bytes, header, t.rootPage);
         cands.push({
           kind: 'union', name: crossIndex.map((p) => p.ix).join(' + '),
-          columns: crossIndex.flatMap((p) => { const ix = indexEntries.find((x) => x.name === p.ix); return ix.columns.slice(); }),
+          columns: crossIndex.flatMap((p) => {
+            if (p.kind === 'rowid') return [t.columns[t.rowidAlias]];
+            const ix = indexEntries.find((x) => x.name === p.ix); return ix.columns.slice();
+          }),
           estimatedPagesRead: estPages, estimatedMatched: estMatched, estimateSource: 'stats',
           measuredPagesRead: pagesRead, matched, branches: parts,
           stats: { entries: stats.entries, height: stats.height, entriesPerLeaf: stats.entriesPerLeaf },

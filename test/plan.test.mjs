@@ -1116,3 +1116,80 @@ test('slice 37: cross-index anyOf probe is clean over every name × sku pair', (
   const one = db.plan('items', { anyOf: [{ eq: ['apple'] }, { eq: ['NOPE'] }] })[0];
   assert.equal(one.matched, 1);
 });
+
+test('slice 38: anyOf mixing a ROWID branch with an index branch is a union', () => {
+  // Probe found `anyOf: [{eq: 1}, {eq: ['B2']}]` returned 1 row (the sku
+  // branch) where brute force says 2: `eq: 1` is the rowid alias, and the
+  // union gate only accepted kind 'index'. 1 of 19 edge cases wrong before.
+  const db = openDatabase(load('indexes.db'));
+  db.analyze();
+  const rows = db.rows('items');
+  const brute = rows.filter((r) => r[0] === 1 || r[2] === 'B2');
+  assert.equal(brute.length, 2, 'fixture: rowid 1 is apple, sku B2 is banana');
+  const p = db.plan('items', { anyOf: [{ eq: 1 }, { eq: ['B2'] }] });
+  assert.equal(p.length, 1);
+  assert.equal(p[0].kind, 'union');
+  assert.equal(p[0].name, 'rowid + idx_items_sku');
+  assert.equal(p[0].matched, 2, 'rowid branch plus index branch');
+  assert.equal(p[0].estimatedMatched, 2);
+  assert.equal(p[0].branches.length, 2);
+  assert.equal(p[0].branches[0].index, 'rowid');
+  assert.equal(p[0].branches[0].matched, 1);
+  assert.equal(p[0].branches[1].matched, 1);
+  // reversed branch order is the same union
+  const rev = db.plan('items', { anyOf: [{ eq: ['B2'] }, { eq: 1 }] })[0];
+  assert.equal(rev.name, 'idx_items_sku + rowid');
+  assert.equal(rev.matched, 2);
+  // an absent rowid adds no row (matched 0 for that branch, estimate 1)
+  const absent = db.plan('items', { anyOf: [{ eq: 999 }, { eq: ['B2'] }] })[0];
+  assert.equal(absent.kind, 'union');
+  assert.equal(absent.matched, 1);
+  assert.equal(absent.branches[0].matched, 0);
+  assert.equal(absent.estimatedMatched, 2, 'the rowid branch assumes 1 row — recorded upper bound');
+  // an overlap is deduped (rowid 1 IS the apple row)
+  const ov = db.plan('items', { anyOf: [{ eq: 1 }, { eq: ['apple'] }] })[0];
+  assert.equal(ov.kind, 'union');
+  assert.equal(ov.matched, 1, 'same row from both branches, deduped');
+  assert.equal(ov.estimatedMatched, 2, 'overlap estimate is an upper bound, recorded');
+});
+
+test('slice 38: range + eq OR across different indexes already worked (probe 106 cases)', () => {
+  // (name in [lo,hi)) OR (sku = s) on different indexes: the union gate
+  // accepts a range branch because its best plan is an index candidate.
+  const db = openDatabase(load('indexes.db'));
+  db.analyze();
+  const rows = db.rows('items');
+  const names = [...new Set(rows.map((r) => r[1]))];
+  const skus = [...new Set(rows.map((r) => r[2]))];
+  let cases = 0;
+  for (const [lo, hi] of [['a', 'b'], ['a', 'c'], ['b', 'd'], ['a', 'z']]) {
+    for (const s of skus) {
+      const brute = rows.filter((r) => (r[1] >= lo && r[1] < hi) || r[2] === s);
+      for (const cons of [
+        { anyOf: [{ gte: lo, lt: hi }, { eq: [s] }] },
+        { anyOf: [{ eq: [s] }, { gte: lo, lt: hi }] },
+      ]) {
+        const p = db.plan('items', cons);
+        const best = Math.max(0, ...p.map((c) => c.matched));
+        assert.equal(best, brute.length, `${JSON.stringify(cons)}`);
+        cases += 1;
+      }
+    }
+  }
+  // range on the sku index + eq on the name index
+  for (const [lo, hi] of [['A', 'C'], ['B', 'D']]) {
+    for (const n of names) {
+      const brute = rows.filter((r) => (r[2] >= lo && r[2] < hi) || r[1] === n);
+      const p = db.plan('items', { anyOf: [{ gte: lo, lt: hi }, { eq: [n] }] });
+      const best = Math.max(0, ...p.map((c) => c.matched));
+      assert.equal(best, brute.length, `sku range [${lo},${hi}) OR name=${n}`);
+      cases += 1;
+    }
+  }
+  assert.ok(cases >= 32);
+  // mixed dead-end OR: one branch empty, the other real — still the real row
+  const dead = db.plan('items', { anyOf: [{ eq: ['NOPE'] }, { eq: ['B2'] }] })[0];
+  assert.equal(dead.matched, 1);
+  const both = db.plan('items', { anyOf: [{ eq: ['NOPE'] }, { eq: ['NOPE2'] }] });
+  assert.equal(both.length === 0 || both.every((c) => c.matched === 0), true);
+});
