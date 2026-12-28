@@ -1252,7 +1252,51 @@ export function openDatabase(bytes) {
       const t = find(tableName);
       const cands = [];
       const deadEnds = [];
+      // OR across DIFFERENT indexes: `anyOf` branches are normally served by
+      // one index (slice 35), but `(name='apple') OR (sku='B2')` has each
+      // branch on its own index. Applying both branches to every index reads
+      // the OR value as that index's leading column and returns one branch
+      // only (probe on indexes.db: 12 of 16 cases wrong, 16 rows returned
+      // where brute force says 28). When the branches pick different indexes,
+      // run each branch on its own index and union the rowids instead.
+      let crossIndex = null;
+      if (Array.isArray(constraints.anyOf) && constraints.anyOf.length > 1) {
+        const picks = [];
+        for (const br of constraints.anyOf) {
+          const sub = this.plan(tableName, br);
+          const best = sub.find((c) => c.kind === 'index' && !c.deadEnd);
+          if (!best) { picks.length = 0; break; }
+          picks.push({ ix: best.name, br, est: best.estimatedMatched, estPages: best.estimatedPagesRead });
+        }
+        if (picks.length === constraints.anyOf.length && new Set(picks.map((p) => p.ix)).size > 1) crossIndex = picks;
+      }
+      if (crossIndex) {
+        const out = new Set(); let pagesRead = 0; let visited = 0; let skipped = 0;
+        let estMatched = 0; let estPages = 0; const parts = [];
+        for (const pk of crossIndex) {
+          const got = this.seek(pk.ix, pk.br);
+          pagesRead += got.pagesRead; visited += got.visited; skipped += got.skipped;
+          estMatched += pk.est; estPages += pk.estPages;
+          parts.push({ index: pk.ix, matched: got.length, estimatedMatched: pk.est });
+          for (const r of got) {
+            const key = t.withoutRowid
+              ? r.map((v) => (v instanceof Uint8Array ? `b:${v.join(',')}` : String(v))).join('\u0000')
+              : String(r[r.length - 1]);
+            out.add(key);
+          }
+        }
+        const matched = out.size;
+        const stats = indexStats(bytes, header, (indexesFor(tableName).find((x) => x.name === crossIndex[0].ix)).rootPage);
+        cands.push({
+          kind: 'union', name: crossIndex.map((p) => p.ix).join(' + '),
+          columns: crossIndex.flatMap((p) => { const ix = indexEntries.find((x) => x.name === p.ix); return ix.columns.slice(); }),
+          estimatedPagesRead: estPages, estimatedMatched: estMatched, estimateSource: 'stats',
+          measuredPagesRead: pagesRead, matched, branches: parts,
+          stats: { entries: stats.entries, height: stats.height, entriesPerLeaf: stats.entriesPerLeaf },
+        });
+      }
       for (const ix of indexesFor(tableName)) {
+        if (crossIndex) continue;
         if (!ix.columns || ix.columns.length === 0) continue;
         if (!ix.orders || ix.orders.length === 0) continue;
         if (ix.where) continue; // partial index: cannot be used without a predicate check

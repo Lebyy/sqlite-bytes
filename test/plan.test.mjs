@@ -1064,3 +1064,55 @@ test('slice 36: leading-range eqAny is exact on comp4 too, and the probe is clea
   }
   assert.ok(checked >= 4);
 });
+
+test('slice 37: anyOf across DIFFERENT indexes — (name=v) OR (sku=v) unions the rowids', () => {
+  // indexes.db: name='apple' is on idx_items_name, sku='B2' is on
+  // idx_items_sku. Before, both branches were applied to every index (the
+  // OR value read as that index's leading column), so plan() returned 1 row
+  // where brute force says 2 (probe: 12 of 16 cases wrong, 16 rows vs 28).
+  const db = openDatabase(load('indexes.db'));
+  db.analyze();
+  const rows = db.rows('items');
+  const cons = { anyOf: [{ eq: ['apple'] }, { eq: ['B2'] }] };
+  const brute = rows.filter((r) => r[1] === 'apple' || r[2] === 'B2');
+  assert.equal(brute.length, 2, 'fixture: one name row and one sku row');
+  const p = db.plan('items', cons);
+  assert.equal(p.length, 1, 'one union candidate, not one per index');
+  const c = p[0];
+  assert.equal(c.kind, 'union');
+  assert.equal(c.name, 'idx_items_name + idx_items_sku');
+  assert.equal(c.matched, 2, 'union of the two descents');
+  assert.equal(c.estimatedMatched, 2);
+  assert.equal(c.branches.length, 2);
+  assert.equal(c.branches[0].index, 'idx_items_name');
+  assert.equal(c.branches[1].index, 'idx_items_sku');
+  assert.equal(c.measuredPagesRead,
+    db.seek('idx_items_name', { eq: ['apple'] }).pagesRead
+    + db.seek('idx_items_sku', { eq: ['B2'] }).pagesRead, 'pages summed');
+});
+
+test('slice 37: cross-index anyOf probe is clean over every name × sku pair', () => {
+  const db = openDatabase(load('indexes.db'));
+  db.analyze();
+  const rows = db.rows('items');
+  const names = [...new Set(rows.map((r) => r[1]))];
+  const skus = [...new Set(rows.map((r) => r[2]))];
+  let cases = 0;
+  for (const n of names) for (const s of skus) {
+    const cons = { anyOf: [{ eq: [n] }, { eq: [s] }] };
+    const brute = rows.filter((r) => r[1] === n || r[2] === s).length;
+    const p = db.plan('items', cons);
+    const best = Math.max(0, ...p.map((c) => c.matched));
+    assert.equal(best, brute, `name=${n} OR sku=${s}`);
+    cases += 1;
+  }
+  assert.equal(cases, 16, '4 names × 4 skus');
+  // same-index OR keeps its slice-35 shape (one index, two descents)
+  const same = db.plan('items', { anyOf: [{ eq: ['apple'] }, { eq: ['banana'] }] })[0];
+  assert.equal(same.kind, 'index');
+  assert.equal(same.matched, 2);
+  assert.equal(same.estimatedMatched, 2);
+  // a branch with no rows still contributes nothing, not a wrong union
+  const one = db.plan('items', { anyOf: [{ eq: ['apple'] }, { eq: ['NOPE'] }] })[0];
+  assert.equal(one.matched, 1);
+});
