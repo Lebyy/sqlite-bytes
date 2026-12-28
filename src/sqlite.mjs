@@ -1253,6 +1253,18 @@ export function openDatabase(bytes) {
                 const groupScaled = groupHits * (stats.entries / hist.tupleSample.length);
                 estMatched = Math.max(1, Math.round(groupScaled * f1 * f2));
                 source = 'stats';
+              } else if (f1 !== null && f2 !== null) {
+                // no sample tuple satisfies all three predicates (the leading
+                // value may not be in the sample at all): keep the leading
+                // column's average group size and take BOTH sub-column
+                // fractions from their own histograms, including column 3.
+                // The key-rank product below never consults the column-3
+                // distribution, so a bound on col2 fell back to a uniform
+                // guess; the histogram is a measurement of the sample.
+                const leadDistinct = hist.prefixDistinct && hist.prefixDistinct[0] > 0 ? hist.prefixDistinct[0] : 0;
+                const perLeading = leadDistinct > 0 ? stats.entries / leadDistinct : stats.entries;
+                estMatched = Math.max(1, Math.round(perLeading * f1 * f2));
+                source = 'stats';
               } else {
                 estMatched = Math.max(1, Math.round(stats.entries * leadingFraction(constraints) * col2Fraction(constraints.col3, ix.orders[2] ?? 1)));
                 source = 'stats';

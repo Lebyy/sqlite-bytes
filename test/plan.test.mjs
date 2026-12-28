@@ -660,3 +660,41 @@ test('slice 28: col3 group identity follows the index comparator, not ===', () =
   assert.equal(r.length, 20);
   assert.ok(r.every((e) => e[0] === 'g2' && e[1] >= 'k010' && e[1] < 'k030' && e[2] >= 'v05' && e[2] < 'v20'));
 });
+
+test('three-column fallback: column-3 histogram is consulted when no sample tuple matches all three predicates', () => {
+  // comp4.db is 3600 rows over 1200 distinct leading values ('g0000'..'g1199'),
+  // three rows each, with b and c fully correlated (b='k0n' <=> c='v0n'). The
+  // stratified tuple sample caps at 512 entries, so many leading values — here
+  // g0900 — never appear in it. A bound on all three columns then has no joint
+  // sample hit at all and the estimator takes its chain/fallback path.
+  const db = openDatabase(load('comp4.db'));
+  db.analyze();
+  const st = db.stats().indexes.idx_t_abc;
+  assert.equal(st.entries, 3600);
+  assert.ok(!st.tupleSample.some((t) => t[0] === 'g0900'), 'g0900 must be absent from the sample to force the fallback');
+
+  const q = { eq: ['g0900'], gte: 'k000', col3: { gte: 'v01', lt: 'v02' } };
+  const p = db.plan('t', q)[0];
+  const got = db.seek('idx_t_abc', q);
+  // the real answer is one row; col2's histogram says ~1/3 of the sample falls
+  // in [v01,v02) given b>=k000, and the leading group averages 3 rows.
+  assert.equal(got.length, 1);
+  assert.equal(p.matched, 1);
+  assert.equal(p.estimatedMatched, 1);
+  assert.equal(p.estimateSource, 'stats', 'the stats path must be the one answering');
+  // the key-rank fallback this replaced ignored the column-3 histogram entirely
+  // and predicted 9 rows for this one-row query.
+  assert.ok(p.estimatedMatched < 9, 'must do better than the col3-blind key-rank product');
+
+  const gold = live('comp4.db', "select a,b,c from t indexed by idx_t_abc where a='g0900' and b>='k000' and c>='v01' and c<'v02'") ?? golden('comp4.golden.json');
+  assert.deepEqual(got.map((r) => [r[0], r[1], r[2]]), gold.map((r) => [r.a, r.b, r.c]));
+  assert.equal(gold.length, 1);
+
+  // the two bounded triads still land on the real count through the same path
+  for (const [lo, hi, cLo, cHi] of [['k011', 'k028', 'v00', 'v10'], ['k000', 'k020', 'v01', 'v02']]) {
+    const t = db.plan('t', { eq: ['g0900'], gte: lo, lt: hi, col3: { gte: cLo, lt: cHi } })[0];
+    assert.equal(t.estimateSource, 'stats');
+    assert.equal(t.estimatedMatched, 1);
+    assert.equal(t.matched, 1);
+  }
+});
