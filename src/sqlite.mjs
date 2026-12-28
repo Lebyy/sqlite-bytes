@@ -1249,9 +1249,13 @@ export function openDatabase(bytes) {
             } else {
               const f1 = histogramRangeFraction(hist.tupleHistograms[1], bLo, bHi, { loInclusive: bLoIncl, hiInclusive: bHiIncl, cmp: cmp1, total: hist.tupleSample.length });
               const f2 = histogramRangeFraction(hist.tupleHistograms[2], cLo, cHi, { loInclusive: cLoIncl, hiInclusive: cHiIncl, cmp: cmp2, total: hist.tupleSample.length });
-              if (f1 !== null && f2 !== null && groupHits > 0) {
-                const groupScaled = groupHits * (stats.entries / hist.tupleSample.length);
-                estMatched = Math.max(1, Math.round(groupScaled * f1 * f2));
+              if (groupHits > 0) {
+                // the leading value IS in the sample: the joint sample count is
+                // the measurement, so trust it even when it is zero (a
+                // near-empty intersection under an anti-correlated trio). The
+                // histogram product below assumes col1 and col3 are independent
+                // inside the group and over-estimated 93 vs 5 real on comp5.db.
+                estMatched = Math.max(1, Math.round((jointHits * stats.entries) / hist.tupleSample.length));
                 source = 'stats';
               } else if (f1 !== null && f2 !== null) {
                 // no sample tuple satisfies all three predicates (the leading

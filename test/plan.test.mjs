@@ -698,3 +698,35 @@ test('three-column fallback: column-3 histogram is consulted when no sample tupl
     assert.equal(t.matched, 1);
   }
 });
+
+test('three-column fallback: joint sample count beats the independence product when the leading group is in the sample', () => {
+  // comp5.db is 8000 rows over 20 leading values, 400 rows each, with b and c
+  // anti-correlated inside every group (b='k0nn' <=> c='v3(99-nn)'). The
+  // tuple sample holds ~24 of each group's 400 rows, so a bound can pick
+  // tuples on each column while missing the intersection entirely.
+  const db = openDatabase(load('comp5.db'));
+  db.analyze();
+  const st = db.stats().indexes.idx_t_abc;
+  assert.equal(st.entries, 8000);
+  const grp = st.tupleSample.filter((t) => t[0] === 'g010');
+  assert.ok(grp.length > 0, 'the leading group must be in the sample for this case');
+  assert.equal(grp.filter((t) => t[1] >= 'k150' && t[2] >= 'v245').length, 0, 'the sample intersection must be empty to exercise the fallback');
+  assert.ok(grp.filter((t) => t[1] >= 'k150').length > 0 && grp.filter((t) => t[2] >= 'v245').length > 0, 'both marginals must be non-empty, so the independence product is the wrong answer');
+
+  const q = { eq: ['g010'], gte: 'k150', col3: { gte: 'v245' } };
+  const p = db.plan('t', q)[0];
+  const got = db.seek('idx_t_abc', q);
+  assert.equal(p.estimateSource, 'stats');
+  assert.equal(got.length, 5);
+  // the histogram product (14/24 * 10/24 * 400) said 93; the joint sample
+  // count says ~1, which is the honest lower bound the sample supports.
+  assert.equal(p.estimatedMatched, 1);
+  const gold = live('comp5.db', "select a,b,c from t indexed by idx_t_abc where a='g010' and b>='k150' and c>='v245'") ?? golden('comp5.golden.json');
+  assert.deepEqual(got.map((r) => [r[0], r[1], r[2]]), gold.map((r) => [r.a, r.b, r.c]));
+  assert.equal(gold.length, 5);
+
+  // a bound that the sample does intersect still lands on the real count
+  const ok = db.plan('t', { eq: ['g010'], gte: 'k100', col3: { gte: 'v250' } })[0];
+  assert.equal(ok.estimatedMatched, 49);
+  assert.equal(ok.matched, 50);
+});
