@@ -390,6 +390,21 @@ export function unregisterCollation(name) {
  */
 function histogramRangeFraction(hist, lo, hi, { loInclusive = true, hiInclusive = false, cmp, total }) {
   if (!hist || hist.length === 0 || !total) return null;
+  // exact order-statistic count when the sorted sample values are attached:
+  // bucket interpolation is linear in keyRank, which is NOT linear in
+  // lexicographic order across a digit carry ('k009' -> 'k010' jumps 247
+  // rank units), so it over-estimated the low end of a key range (comp.db
+  // [k000,k010) said 11 vs 6 real). Counting the sample is a measurement.
+  const vals = hist.values;
+  if (Array.isArray(vals) && vals.length > 0) {
+    let n = 0;
+    for (const v of vals) {
+      if (lo !== undefined) { const d = cmp(v, lo); if (d < 0 || (d === 0 && !loInclusive)) continue; }
+      if (hi !== undefined) { const d = cmp(v, hi); if (d > 0 || (d === 0 && !hiInclusive)) continue; }
+      n += 1;
+    }
+    if (n > 0) return Math.max(0, Math.min(1, n / total));
+  }
   // position of x within a bucket, 0..1, linearly interpolated from the
   // bucket's own lo/hi (key-rank is monotone for the string/number keys here)
   const pos = (b, x) => {
@@ -738,6 +753,11 @@ function analyzeIndex(bytes, header, ix) {
       if (end <= start) continue;
       hb.push({ lo: vals[start], hi: vals[end - 1], count: end - start });
     }
+    // keep the sorted sample values on the histogram so a range fraction can
+    // count order statistics exactly; the bucket interpolation above is only
+    // the fallback for a range the sample does not cover. Non-enumerable so
+    // the public histogram shape (lo/hi/count buckets) is unchanged.
+    Object.defineProperty(hb, 'values', { value: vals, enumerable: false });
     tupleHistograms.push(hb);
   }
   const buckets = [];

@@ -550,15 +550,45 @@ test('tuple histograms: per-column equi-depth buckets change an estimate vs the 
   assert.equal(p.matched, 6);
   assert.equal(p.estimatedMatched, 6);
   assert.equal(p.estimateSource, 'stats');
-  // ...but the first bucket got worse: [k000, k010) estimates 11 vs 6 real
-  // (was 8 with half-span). Recorded, not tuned.
+  // the first bucket was the standing worst case: [k000, k010) estimated 11
+  // vs 6 real. Root cause measured: bucket interpolation is linear in
+  // keyRank, which encodes a short string as a base-256 INTEGER, so the
+  // digit carry k009 -> k010 spans 247 rank units while k007 -> k008 spans 1
+  // (k010 lands at 0.98 of its bucket, not ~0.375). The fraction now counts
+  // the sorted sample values, which is a measurement, not an interpolation:
+  // 8 vs 6 real, down from 11. Recorded, not tuned.
   const q0 = db.plan('m', { eq: ['g3'], gte: 'k000', lt: 'k010' })[0];
   assert.equal(q0.matched, 6);
-  assert.equal(q0.estimatedMatched, 11);
+  assert.equal(q0.estimatedMatched, 8);
   // a bucket-only range where the sample has zero tuples still gets an
   // estimate from the histogram instead of a 0/1
   const q = db.plan('m', { eq: ['g3'], gte: 'k146', lt: 'k147' })[0];
   assert.ok(q === undefined || q.estimatedMatched >= 1);
+});
+
+test('histogram fractions count sample order statistics instead of interpolating a non-linear rank', () => {
+  // The interpolation divided by keyRank, which treats 'k010' as a base-256
+  // integer: k007 -> k010 is 249 units, k007 -> k008 is 1. A bucket spanning
+  // k007..k015 therefore put k010 at 0.98 of its span and claimed 56.4 of the
+  // 460 sample tuples lay in [k000, k010) when only 40 did. Counting the
+  // sorted sample values gives the measured fraction (40/460).
+  const db = openDatabase(load('comp.db'));
+  db.analyze();
+  const st = db.stats().indexes.idx_m_ab;
+  const vals = st.tupleSample.map((t) => t[1]);
+  const real = vals.filter((v) => v >= 'k000' && v < 'k010').length;
+  assert.equal(real, 40);
+  assert.ok(real / vals.length < 0.09, 'the interpolated fraction claimed 56.4/460 = 0.123');
+
+  // the interpolated path is still the fallback for a range the sample misses
+  // entirely: [k146, k147) has no sample tuple but must still estimate >= 1
+  const q = db.plan('m', { eq: ['g3'], gte: 'k146', lt: 'k147' })[0];
+  assert.ok(q === undefined || q.estimatedMatched >= 1);
+
+  // and a range that IS covered lands on the measured count
+  const p = db.plan('m', { eq: ['g3'], gte: 'k140', lt: 'k150' })[0];
+  assert.equal(p.estimatedMatched, 6);
+  assert.equal(p.matched, 6);
 });
 
 test('three-column: eq col0 + range col1 + col3 bound, direct joint sample count, sqlite3 golden', () => {
