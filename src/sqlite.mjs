@@ -966,7 +966,29 @@ export function openDatabase(bytes) {
      *   prefix string prefix of the leading TEXT column
      * Bounds honour the index's declared ASC/DESC order.
      */
-    seek(indexName, { eq, eqAny, gte, gt, lt, lte, prefix, col2, col3 } = {}) {
+    seek(indexName, { eq, eqAny, anyOf, gte, gt, lt, lte, prefix, col2, col3 } = {}) {
+      // OR of mixed columns on the same index: `(a = 'g3') OR (b = 'k020')`.
+      // Each branch is its own constraint object and its own descent; the
+      // entries are concatenated and deduped by full entry, the counters sum.
+      // (The branches may overlap, so the row count is deduped but the page
+      // count is the sum of the descents — recorded in the limits.)
+      if (Array.isArray(anyOf) && anyOf.length > 0) {
+        const out = []; const seen = new Set();
+        let pagesRead = 0; let visited = 0; let skipped = 0;
+        for (const br of anyOf) {
+          const got = this.seek(indexName, br);
+          pagesRead += got.pagesRead; visited += got.visited; skipped += got.skipped;
+          for (const r of got) {
+            const k = r.map((v) => (v instanceof Uint8Array ? `b:${v.join(',')}` : String(v))).join('\u0000');
+            if (seen.has(k)) continue;
+            seen.add(k); out.push(r);
+          }
+        }
+        Object.defineProperty(out, 'pagesRead', { value: pagesRead, enumerable: false });
+        Object.defineProperty(out, 'visited', { value: visited, enumerable: false });
+        Object.defineProperty(out, 'skipped', { value: skipped, enumerable: false });
+        return out;
+      }
       // OR of equalities on the leading column: one descent per value, the
       // entries concatenated and deduped by full entry (same row cannot be
       // returned twice for two different leading values, but a self-join style
@@ -1224,7 +1246,7 @@ export function openDatabase(bytes) {
           if (ix.orders[0] === -1) continue;
           if (!comparatorFor(ix.collations && ix.collations[0]).prefixSafe) continue;
         }
-        if (constraints.eq === undefined && constraints.eqAny === undefined && constraints.gte === undefined && constraints.gt === undefined
+        if (constraints.eq === undefined && constraints.eqAny === undefined && constraints.anyOf === undefined && constraints.gte === undefined && constraints.gt === undefined
             && constraints.lt === undefined && constraints.lte === undefined && (constraints.prefix === undefined || constraints.prefix === null)
             && constraints.col2 === undefined && constraints.col3 === undefined) continue;
         if (constraints.col2 !== undefined && ix.columns.length < 2) continue;
@@ -1422,6 +1444,18 @@ export function openDatabase(bytes) {
             estMatched = fromStats; source = 'stats';
           } else {
             estMatched = estimateMatched(stats, constraints, ix); source = 'key-rank';
+          }
+          if (Array.isArray(constraints.anyOf) && constraints.anyOf.length > 0) {
+            // mixed-column OR: sum the branch estimates (the branches may
+            // overlap, so this is an upper bound unless they are disjoint —
+            // the recorded limits say so).
+            let sum = 0;
+            for (const br of constraints.anyOf) {
+              const sub = this.plan(tableName, br)[0];
+              if (sub && sub.kind === 'index' && sub.name === ix.name) sum += sub.estimatedMatched;
+            }
+            estMatched = sum;
+            source = 'stats';
           }
           if (Array.isArray(constraints.eqAny) && constraints.eqAny.length > 0) {
             // OR of equalities: the estimate is the sum of the per-value

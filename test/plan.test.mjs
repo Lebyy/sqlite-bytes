@@ -959,3 +959,51 @@ test('slice 34: eqAny values normalize like an eq array (scalar vs array, duplic
   assert.equal(both.estimatedMatched, 180);
   assert.equal(both.matched, 180);
 });
+
+test('slice 35: anyOf is an OR of mixed columns on the same index — (a=v) OR (b=v)', () => {
+  // comp.db idx_m_ab: a='g3' is 90 rows, b='k020' is 6 rows in group g0,
+  // and the two sets are disjoint, so the union is 96.
+  const db = openDatabase(load('comp.db'));
+  db.analyze();
+  const all = db.indexEntries('idx_m_ab');
+  const brute = all.filter((e) => e[0] === 'g3' || e[1] === 'k020');
+  assert.equal(brute.length, 96, 'fixture: the two branches are disjoint and sum to 96');
+  const got = db.seek('idx_m_ab', { anyOf: [{ eq: ['g3'] }, { col2: { gte: 'k020', lte: 'k020' } }] });
+  assert.equal(got.length, 96, 'rows deduped across the branches');
+  assert.equal(got.pagesRead, db.seek('idx_m_ab', { eq: ['g3'] }).pagesRead
+    + db.seek('idx_m_ab', { col2: { gte: 'k020', lte: 'k020' } }).pagesRead,
+    'two descents, pages summed');
+  const p = db.plan('m', { anyOf: [{ eq: ['g3'] }, { col2: { gte: 'k020', lte: 'k020' } }] })[0];
+  assert.equal(p.name, 'idx_m_ab');
+  assert.equal(p.estimatedMatched, 96);
+  assert.equal(p.matched, 96);
+
+  // overlapping branches: the rows are deduped (90) but the summed estimate
+  // stays an upper bound (90 + 6 = 96) — recorded, not tuned.
+  const ov = db.seek('idx_m_ab', { anyOf: [{ eq: ['g3'] }, { eq: ['g3', 'k023'] }] });
+  assert.equal(ov.length, 90, 'a subset branch adds no rows');
+  const po = db.plan('m', { anyOf: [{ eq: ['g3'] }, { eq: ['g3', 'k023'] }] })[0];
+  assert.equal(po.matched, 90);
+  assert.equal(po.estimatedMatched, 96, 'overlap is an upper bound, recorded');
+});
+
+test('slice 35: the third-column OR under a two-column eq prefix already works', () => {
+  // comp3.db idx_t_abc: g2/k002 has 20 rows, 10 with c='v02' and 10 with
+  // c='v22'; the slice-34 eq prefix extension already covers this shape, so
+  // it is asserted here rather than re-implemented.
+  const db = openDatabase(load('comp3.db'));
+  db.analyze();
+  const one = db.seek('idx_t_abc', { eq: ['g2', 'k002'] });
+  assert.equal(one.length, 20);
+  const want = one.filter((e) => e[2] === 'v02' || e[2] === 'v22');
+  assert.equal(want.length, 20);
+  const got = db.seek('idx_t_abc', { eq: ['g2', 'k002'], eqAny: ['v02', 'v22'] });
+  assert.equal(got.length, 20, 'a=b prefix + OR on the third column');
+  const p = db.plan('t', { eq: ['g2', 'k002'], eqAny: ['v02', 'v22'] })[0];
+  assert.equal(p.estimatedMatched, 20);
+  assert.equal(p.matched, 20);
+  // a single value on the third column still works and is exact
+  const single = db.plan('t', { eq: ['g2', 'k002'], eqAny: ['v02'] })[0];
+  assert.equal(single.estimatedMatched, 10);
+  assert.equal(single.matched, 10);
+});
