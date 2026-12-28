@@ -1268,7 +1268,13 @@ export function openDatabase(bytes) {
           // (`eq: 1` is the rowid alias, not an index column) — a rowid branch
           // mixed with an index branch is still a union, and the gate used to
           // reject it (probe: `rowid=1 OR sku='B2'` returned 1 row vs brute 2).
-          const best = sub.find((c) => (c.kind === 'index' || c.kind === 'rowid') && !c.deadEnd);
+          // a dead branch (no rows at all) is still a branch: it contributes
+          // 0 rows, but it must not cancel the union (probe: a 4-branch anyOf
+          // with a 'NOPE' branch returned 1 row where brute force says 2-3;
+          // 36 of 100 dead-branch cases wrong). Prefer a live candidate; fall
+          // back to the dead-end candidate so its index is still a pick.
+          const best = sub.find((c) => (c.kind === 'index' || c.kind === 'rowid') && !c.deadEnd)
+            || sub.find((c) => c.kind === 'index' || c.kind === 'rowid');
           if (!best) { picks.length = 0; break; }
           picks.push({ ix: best.name, kind: best.kind, br, est: best.estimatedMatched, estPages: best.estimatedPagesRead });
         }
@@ -1295,9 +1301,17 @@ export function openDatabase(bytes) {
           estMatched += pk.est; estPages += pk.estPages;
           parts.push({ index: pk.ix, matched: got.length, estimatedMatched: pk.est });
           for (const r of got) {
-            const key = t.withoutRowid
-              ? r.map((v) => (v instanceof Uint8Array ? `b:${v.join(',')}` : String(v))).join('\u0000')
-              : String(r[r.length - 1]);
+            // Dedupe by ROW IDENTITY, not the whole entry: a WITHOUT ROWID
+            // index entry is [index cols..., PK cols...], so the same row
+            // looks different on two indexes. Its identity is the trailing
+            // PK columns (`tablePk.length` of them). Probe: `a='apple' OR
+            // b='x1'` on wr2.db returned 2 rows where brute force says 1 —
+            // 16 of 58 WITHOUT ROWID cases wrong.
+            const pkLen = t.withoutRowid && Array.isArray(t.tablePk) ? t.tablePk.length : 0;
+            const idVals = t.withoutRowid
+              ? (pkLen > 0 ? r.slice(r.length - pkLen) : r)
+              : [r[r.length - 1]];
+            const key = idVals.map((v) => (v instanceof Uint8Array ? `b:${v.join(',')}` : String(v))).join('\u0000');
             out.add(key);
           }
         }

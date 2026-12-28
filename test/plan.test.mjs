@@ -1193,3 +1193,125 @@ test('slice 38: range + eq OR across different indexes already worked (probe 106
   const both = db.plan('items', { anyOf: [{ eq: ['NOPE'] }, { eq: ['NOPE2'] }] });
   assert.equal(both.length === 0 || both.every((c) => c.matched === 0), true);
 });
+
+test('slice 39: anyOf with THREE branches on three access paths (rowid + name + sku)', () => {
+  // indexes.db: rowid 1, name='apricot' (row 3), sku='D4' (row 4) are three
+  // different rows. The union must dedupe per rowid across all three, not
+  // just two. Probe: 80 cases with 3-4 branches, 0 wrong after the dead-end
+  // fix (before it, 7 of 80 were wrong when a branch had no rows).
+  const db = openDatabase(load('indexes.db'));
+  db.analyze();
+  const rows = db.rows('items');
+  const cons = { anyOf: [{ eq: 1 }, { eq: ['apricot'] }, { eq: ['D4'] }] };
+  const brute = rows.filter((r) => r[0] === 1 || r[1] === 'apricot' || r[2] === 'D4');
+  assert.equal(brute.length, 3, 'fixture: three different rows');
+  const p = db.plan('items', cons);
+  assert.equal(p.length, 1);
+  const c = p[0];
+  assert.equal(c.kind, 'union');
+  assert.equal(c.name, 'rowid + idx_items_name + idx_items_sku');
+  assert.equal(c.matched, 3);
+  assert.equal(c.estimatedMatched, 3);
+  assert.equal(c.branches.length, 3);
+  assert.deepEqual(c.branches.map((b) => b.index), ['rowid', 'idx_items_name', 'idx_items_sku']);
+  assert.deepEqual(c.branches.map((b) => b.matched), [1, 1, 1]);
+
+  // dedupe across three: all three branches point at the SAME row
+  // row 1 = apple / A1, so rowid 1, name apple and sku A1 are one row.
+  const same = db.plan('items', { anyOf: [{ eq: 1 }, { eq: ['apple'] }, { eq: ['A1'] }] });
+  assert.equal(same[0].kind, 'union');
+  assert.equal(same[0].matched, 1, 'one row, three branches');
+  assert.equal(same[0].estimatedMatched, 3, 'summed branch estimates — recorded upper bound');
+
+  // 3-branch probe over every combination: rows always equal brute force
+  const names = ['apple', 'banana', 'apricot', 'cherry'];
+  const skus = ['A1', 'B2', 'C3', 'D4'];
+  let cases = 0;
+  for (const rid of [1, 2, 3, 4]) for (const n of names) for (const s of skus) {
+    const cons3 = { anyOf: [{ eq: rid }, { eq: [n] }, { eq: [s] }] };
+    const want = rows.filter((r) => r[0] === rid || r[1] === n || r[2] === s).length;
+    const got = db.plan('items', cons3);
+    assert.equal(Math.max(0, ...got.map((x) => x.matched)), want, JSON.stringify(cons3));
+    cases += 1;
+  }
+  assert.equal(cases, 64);
+});
+
+test('slice 39: a dead branch does NOT cancel the union (probe 36 of 100 were wrong)', () => {
+  // indexes.db: {anyOf:[{eq:['NOPE']},{eq:['B2']}]} returned 1 row while
+  // brute force says 2 when the dead branch was one of three; the gate
+  // required every branch's best plan to be live. A dead branch is still a
+  // branch — it contributes 0 rows.
+  const db = openDatabase(load('indexes.db'));
+  db.analyze();
+  const rows = db.rows('items');
+  const names = ['apple', 'banana', 'apricot', 'cherry'];
+  const skus = ['A1', 'B2', 'C3', 'D4'];
+  let cases = 0;
+  for (const n of names) for (const s of skus) {
+    for (const cons of [
+      { anyOf: [{ eq: ['NOPE'] }, { eq: [n] }, { eq: [s] }] },
+      { anyOf: [{ eq: [n] }, { eq: ['NOPE'] }, { eq: [s] }] },
+      { anyOf: [{ eq: [n] }, { eq: [s] }, { eq: ['NOPE'] }] },
+    ]) {
+      const want = rows.filter((r) => r[1] === n || r[2] === s).length;
+      const got = db.plan('items', cons);
+      assert.equal(Math.max(0, ...got.map((x) => x.matched)), want, JSON.stringify(cons));
+      cases += 1;
+    }
+  }
+  assert.equal(cases, 48, '4 names × 4 skus × 3 dead positions');
+  // 2-branch dead + alive (same index) still 1 row
+  const two = db.plan('items', { anyOf: [{ eq: ['NOPE'] }, { eq: ['B2'] }] })[0];
+  assert.equal(two.matched, 1);
+  // both branches dead: no union row, matched 0
+  const both = db.plan('items', { anyOf: [{ eq: ['NOPE'] }, { eq: ['NOPE2'] }] });
+  assert.equal(both.every((c) => c.matched === 0), true);
+});
+
+test('slice 39: WITHOUT ROWID anyOf across two indexes — union dedupes by PK, not full entry', () => {
+  // wr2.db: w(k TEXT PRIMARY KEY, a, b, c) WITHOUT ROWID, idx_w_a on a and
+  // idx_w_b on b. A WITHOUT ROWID index entry is [index cols..., PK cols...],
+  // so the same row looks different on the two indexes; the dedupe key is the
+  // trailing PK. Probe: 16 of 58 cases double-counted an overlap before
+  // (a='apple' OR b='x1' returned 2 where brute force says 1).
+  const db = openDatabase(load('wr2.db'));
+  db.analyze();
+  const rows = db.rows('w');
+  const cons = { anyOf: [{ eq: ['apple'] }, { eq: ['x1'] }] };
+  const brute = rows.filter((r) => r[1] === 'apple' || r[2] === 'x1');
+  assert.equal(brute.length, 1, 'fixture: apple and x1 are the same row (k1)');
+  const p = db.plan('w', cons);
+  assert.equal(p.length, 1);
+  assert.equal(p[0].kind, 'union');
+  assert.equal(p[0].name, 'idx_w_a + idx_w_b');
+  assert.equal(p[0].matched, 1, 'overlap deduped by the PK tail');
+  assert.equal(p[0].estimatedMatched, 2, 'summed branch estimates (1+1) — recorded upper bound');
+  assert.equal(p[0].branches.length, 2);
+  // disjoint rows: apple (k1) OR x2 (k2) = 2 rows
+  const dis = db.plan('w', { anyOf: [{ eq: ['apple'] }, { eq: ['x2'] }] })[0];
+  assert.equal(dis.matched, 2);
+  assert.equal(dis.name, 'idx_w_a + idx_w_b');
+  // every a × b pair against brute force (including a dead 'NOPE' value)
+  const A = [...new Set(rows.map((r) => r[1]))];
+  const B = [...new Set(rows.map((r) => r[2]))];
+  let cases = 0;
+  for (const a of [...A, 'NOPE']) for (const b of [...B, 'NOPE']) {
+    const want = rows.filter((r) => r[1] === a || r[2] === b).length;
+    for (const c of [{ anyOf: [{ eq: [a] }, { eq: [b] }] }, { anyOf: [{ eq: [b] }, { eq: [a] }] }]) {
+      const got = db.plan('w', c);
+      assert.equal(Math.max(0, ...got.map((x) => x.matched)), want, JSON.stringify(c));
+      cases += 1;
+    }
+  }
+  assert.equal(cases, 50, '5 × 5 × 2 orders');
+  // range on a (values apple..cherry, all < 'x') + eq on b — disjoint domains
+  let rcases = 0;
+  for (const [lo, hi] of [['ap', 'c'], ['b', 'c'], ['a', 'b'], ['ch', 'd']]) for (const b0 of ['x1', 'x2', 'x9']) {
+    const want = rows.filter((r) => (r[1] >= lo && r[1] < hi) || r[2] === b0).length;
+    const got = db.plan('w', { anyOf: [{ gte: lo, lt: hi }, { eq: [b0] }] });
+    assert.equal(Math.max(0, ...got.map((x) => x.matched)), want, `a in [${lo},${hi}) OR b=${b0}`);
+    rcases += 1;
+  }
+  assert.equal(rcases, 12);
+});
