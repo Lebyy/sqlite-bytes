@@ -997,6 +997,17 @@ export function openDatabase(bytes) {
         // With an `eq` prefix this is `a = v AND (b = v1 OR b = v2)`: each
         // descent fixes the prefix and one OR value on the next column.
         const eqPrefix = eq === undefined || eq === null ? null : (Array.isArray(eq) ? eq : [eq]);
+        // No eq prefix but a leading range: the OR values apply to the NEXT
+        // column, so each branch is the same leading range plus a col2
+        // equality. (Before: `eqOne` became the OR value, which read as a
+        // leading equality and returned 0 rows for `a>='g0' AND a<'g3' AND
+        // (b='k000' OR b='k012')` — brute force 40.)
+        // Nested-array values (`eqAny: [['g3']]`) are leading-column keys
+        // and a scalar range then applies to the next column; flat scalar
+        // values with a leading range are next-column values.
+        const flatVals = eqAny.every((v) => !Array.isArray(v));
+        const rangeLead = !eqPrefix && flatVals && (gte !== undefined || gt !== undefined
+          || lt !== undefined || lte !== undefined || (prefix !== undefined && prefix !== null));
         const out = []; const seen = new Set();
         let pagesRead = 0; let visited = 0; let skipped = 0;
         for (const e of eqAny) {
@@ -1004,7 +1015,10 @@ export function openDatabase(bytes) {
           // must estimate like `eq: ['g3']`, not like the scalar `eq: 'g3'`
           // (which took a different stat1 branch, 91 vs 90 on comp.db).
           const eqOne = eqPrefix ? [...eqPrefix, e] : (Array.isArray(e) ? e : [e]);
-          const got = this.seek(indexName, { eq: eqOne, gte, gt, lt, lte, prefix, col2, col3 });
+          const cons = rangeLead
+            ? { gte, gt, lt, lte, prefix, col2: { gte: e, lte: e }, col3 }
+            : { eq: eqOne, gte, gt, lt, lte, prefix, col2, col3 };
+          const got = this.seek(indexName, cons);
           pagesRead += got.pagesRead; visited += got.visited; skipped += got.skipped;
           for (const r of got) {
             const k = r.map((v) => (v instanceof Uint8Array ? `b:${v.join(',')}` : String(v))).join('\u0000');
@@ -1463,6 +1477,13 @@ export function openDatabase(bytes) {
             // deduped by seek, the estimates add up linearly).
             const eqPrefix = constraints.eq === undefined || constraints.eq === null ? null
               : (Array.isArray(constraints.eq) ? constraints.eq : [constraints.eq]);
+            // no eq prefix but a leading range: the OR values are col2
+            // equalities under that same range, so each branch is the range
+            // plus `col2: {gte: v, lte: v}` (the shape the descent serves).
+            const flatVals = constraints.eqAny.every((v) => !Array.isArray(v));
+            const rangeLead = !eqPrefix && flatVals && (constraints.gte !== undefined || constraints.gt !== undefined
+              || constraints.lt !== undefined || constraints.lte !== undefined
+              || (constraints.prefix !== undefined && constraints.prefix !== null));
             let sum = 0; const seenVals = new Set();
             for (const e of constraints.eqAny) {
               // a duplicated OR value is the same descent, so it must not
@@ -1471,7 +1492,10 @@ export function openDatabase(bytes) {
               if (seenVals.has(vk)) continue;
               seenVals.add(vk);
               const eqOne = eqPrefix ? [...eqPrefix, e] : (Array.isArray(e) ? e : [e]);
-              const sub = this.plan(tableName, { ...constraints, eqAny: undefined, eq: eqOne })[0];
+              const branch = rangeLead
+                ? { ...constraints, eqAny: undefined, col2: { gte: e, lte: e } }
+                : { ...constraints, eqAny: undefined, eq: eqOne };
+              const sub = this.plan(tableName, branch)[0];
               if (sub && sub.kind === 'index' && sub.name === ix.name) sum += sub.estimatedMatched;
             }
             estMatched = sum;

@@ -1007,3 +1007,60 @@ test('slice 35: the third-column OR under a two-column eq prefix already works',
   assert.equal(single.estimatedMatched, 10);
   assert.equal(single.matched, 10);
 });
+
+test('slice 36: eqAny on the second column under a leading RANGE — a range AND (b=v1 OR b=v2)', () => {
+  // comp3.db idx_t_abc: g0..g3 spans 3 leading groups, each with k000 and
+  // k012 present: 20 rows each -> 40. The eqAny branch used to treat the OR
+  // value as a leading equality, so this returned 0 rows (probe: 8 of 64
+  // cases wrong on comp3, 8 of 32 on comp4).
+  const db = openDatabase(load('comp3.db'));
+  db.analyze();
+  const all = db.indexEntries('idx_t_abc');
+  const brute = all.filter((e) => e[0] >= 'g0' && e[0] < 'g3' && (e[1] === 'k000' || e[1] === 'k012'));
+  assert.equal(brute.length, 40, 'fixture: 40 rows match');
+  const got = db.seek('idx_t_abc', { gte: 'g0', lt: 'g3', eqAny: ['k000', 'k012'] });
+  assert.equal(got.length, 40, 'leading range + OR on the next column');
+  assert.equal(got.pagesRead,
+    db.seek('idx_t_abc', { gte: 'g0', lt: 'g3', col2: { gte: 'k000', lte: 'k000' } }).pagesRead
+    + db.seek('idx_t_abc', { gte: 'g0', lt: 'g3', col2: { gte: 'k012', lte: 'k012' } }).pagesRead,
+    'two descents, pages summed');
+  // the estimate is the sum of the two per-value branches (recorded 42 vs 40
+  // — the single-value col2 estimates were 24 and 18)
+  const p = db.plan('t', { gte: 'g0', lt: 'g3', eqAny: ['k000', 'k012'] })[0];
+  assert.equal(p.name, 'idx_t_abc');
+  assert.equal(p.matched, 40);
+  assert.equal(p.estimatedMatched, 42);
+  // a range that excludes both values is a genuine 0, not a wrong answer
+  const none = db.plan('t', { gte: 'g0', lt: 'g3', eqAny: ['k999', 'k998'] })[0];
+  assert.equal(none.matched, 0);
+  assert.equal(none.estimatedMatched, 0);
+  // the nested-array form (leading-column values + scalar range on the next
+  // column) is unchanged: eqAny [['g3']] with a range on b
+  const cdb = openDatabase(load('comp.db'));
+  cdb.analyze();
+  const r = cdb.plan('m', { eqAny: [['g3']], gte: 'k020', lt: 'k030' })[0];
+  assert.equal(r.estimatedMatched, 6);
+  assert.equal(r.matched, 6);
+});
+
+test('slice 36: leading-range eqAny is exact on comp4 too, and the probe is clean', () => {
+  // comp4.db (3600 rows, 1200 leading): the same shape, measured against
+  // brute force for the values that exist in the fixture.
+  const db = openDatabase(load('comp4.db'));
+  db.analyze();
+  const all = db.indexEntries('idx_t_abc');
+  const a0 = [...new Set(all.map((e) => e[0]))].sort();
+  const bVals = [...new Set(all.map((e) => e[1]))].sort().slice(0, 4);
+  let checked = 0;
+  for (const lo of a0.slice(0, 2)) for (const hi of a0.slice(2, 4)) {
+    const vals = [bVals[0], bVals[2]];
+    const brute = all.filter((e) => e[0] >= lo && e[0] < hi && vals.includes(e[1])).length;
+    const got = db.seek('idx_t_abc', { gte: lo, lt: hi, eqAny: vals });
+    const p = db.plan('t', { gte: lo, lt: hi, eqAny: vals })[0];
+    assert.equal(got.length, brute, `seek ${lo}..${hi} ${vals.join(',')}`);
+    assert.equal(p.matched, brute, `plan ${lo}..${hi} ${vals.join(',')}`);
+    assert.ok(p.estimatedMatched > 0 || brute === 0);
+    checked += 1;
+  }
+  assert.ok(checked >= 4);
+});
