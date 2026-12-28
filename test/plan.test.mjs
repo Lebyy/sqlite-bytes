@@ -760,3 +760,88 @@ test('three-column fallback: joint sample count beats the independence product w
   assert.equal(ok.estimatedMatched, 49);
   assert.equal(ok.matched, 50);
 });
+
+test('slice 32: a descent that returns 0 rows is still a plan, not a missing plan', () => {
+  // comp6.db is 600 leading values x 9 rows (5400 rows). Inside every group b
+  // runs k(base+j) and c = v(16-b): perfectly anti-correlated, so the
+  // intersection is empty whenever both bounds are high. The group base
+  // cycles 0..8, so the first-entry (min-b) sample spans k00..k08 and both
+  // histograms have width. g599 is NOT in the 512-tuple sample
+  // (prefixDistinct[0] = 600), so the histogram chain is what answers:
+  // f1 x f2 x entries/distinct.
+  const db = openDatabase(load('comp6.db'));
+  db.analyze();
+  const st = db.stats().indexes.idx_t_abc;
+  assert.equal(st.entries, 5400);
+  assert.ok(!st.tupleSample.some((t) => t[0] === 'g599'), 'g599 must be absent from the sample to force the fallback');
+  assert.ok(st.tupleSample.some((t) => t[0] === 'g000'), 'the sample must be non-empty and stratified');
+
+  const q = { eq: ['g599'], gte: 'k07', col3: { gte: 'v10' } };
+  const got = db.seek('idx_t_abc', q);
+  assert.equal(got.length, 0, 'the descent is a genuine 0-row descent');
+  const plan = db.plan('t', q);
+  // before slice 32 plan() returned [] here: the 0-row descent was skipped and
+  // an empty intersection was indistinguishable from "no usable index".
+  assert.equal(plan.length, 1);
+  const p = plan[0];
+  assert.equal(p.deadEnd, true);
+  assert.equal(p.matched, 0);
+  assert.equal(p.estimatedMatched, 2, 'the histogram chain says 2 for an empty intersection');
+  assert.equal(p.estimateSource, 'stats');
+  assert.ok(p.estimatedPagesRead >= 1 && p.measuredPagesRead >= 1);
+
+  // the fixture really is an empty intersection with both marginals non-empty
+  const all = db.indexEntries('idx_t_abc');
+  const grp = all.filter((e) => e[0] === 'g599');
+  assert.equal(grp.length, 9);
+  assert.ok(grp.some((e) => e[1] >= 'k07') && grp.some((e) => e[2] >= 'v10'));
+  assert.equal(grp.filter((e) => e[1] >= 'k07' && e[2] >= 'v10').length, 0);
+  const gold = live('comp6.db', "select a,b,c from t indexed by idx_t_abc where a='g599' and b>='k07' and c>='v10'") ?? [];
+  assert.equal(gold.length, 0);
+
+  // a descent that DOES return rows is not flagged, and keeps its rank
+  const ok = db.plan('t', { eq: ['g000'], gte: 'k00', col3: { gte: 'v00' } })[0];
+  assert.ok(ok.matched > 0 && !ok.deadEnd);
+  assert.ok(ok.matched >= 1 && ok.estimatedMatched >= 1);
+});
+
+test('slice 32: an index whose leading column does not match is still dropped, not a dead end', () => {
+  // indexes.db items: eq 'banana' matches idx_items_name only. idx_items_sku
+  // also descends to 0 rows, but it is a wrong index, not an empty answer:
+  // dead-end candidates only surface when NO index survives.
+  const db = openDatabase(load('indexes.db'));
+  const plan = db.plan('items', { eq: 'banana' });
+  assert.deepEqual(plan.map((c) => c.name), ['idx_items_name']);
+  // a value no index matches at all -> the dead ends are surfaced
+  const none = db.plan('items', { eq: 'zzz-no-such-value' });
+  assert.ok(none.length >= 1);
+  assert.ok(none.every((c) => c.matched === 0 && c.deadEnd === true));
+});
+
+test('slice 32: seek() does not over-include the col1 upper boundary when a col3 upper extends the key', () => {
+  // fuzzing comp3 against brute force found: eq ['g0'] + lt 'k042' + col3
+  // lt 'v36' returned 140 entries where 120 match. The scan upper key is
+  // [g0, k042, v36], and entries with b == k042 and c < v36 compare smaller
+  // than it, so the descent kept them; the scalar col1 upper had no
+  // post-filter. Now it does.
+  const db = openDatabase(load('comp3.db'));
+  const all = db.indexEntries('idx_t_abc');
+  const cases = [
+    { eq: ['g0'], lt: 'k000', col3: { lt: 'v36' } },
+    { eq: ['g0'], lt: 'k042', col3: { lt: 'v36' } },
+    { eq: ['g0'], lt: 'k042', col3: { lt: 'v19' } },
+    { eq: ['g0'], lte: 'k042', col3: { lte: 'v36' } },
+  ];
+  for (const cons of cases) {
+    const got = db.seek('idx_t_abc', cons);
+    const brute = all.filter((e) => {
+      if (e[0] !== 'g0') return false;
+      if (cons.lt !== undefined && !(e[1] < cons.lt)) return false;
+      if (cons.lte !== undefined && !(e[1] <= cons.lte)) return false;
+      if (cons.col3.lt !== undefined && !(e[2] < cons.col3.lt)) return false;
+      if (cons.col3.lte !== undefined && !(e[2] <= cons.col3.lte)) return false;
+      return true;
+    });
+    assert.equal(got.length, brute.length, JSON.stringify(cons));
+  }
+});

@@ -1059,6 +1059,27 @@ export function openDatabase(bytes) {
         entries = entries.filter((e) => compareEntry(e, bound, orders, collations) > 0);
       }
       if (eqArr) entries = entries.filter((e) => compareEntry(e, eqArr, orders, collations) === 0);
+      // a scalar upper/lower bound on the next column after an eq prefix is
+      // exact in scanIndex, EXCEPT when a col3 upper bound extended the scan
+      // key to [col0, col1Upper, col3Upper]: entries with col1 == col1Upper
+      // and col3 below col3Upper then compare smaller than the key and were
+      // included (found by fuzzing comp3: lt k042 + col3 lt v36 returned 140
+      // where 120 match). Post-filter col1 against the scalar bounds when
+      // there is an eq prefix, using the index order/collation.
+      if (eqArr && (gt !== undefined || lt !== undefined || lte !== undefined)) {
+        const o1 = [orders[eqArr.length] ?? 1];
+        const c1 = [collations[eqArr.length] ?? 'BINARY'];
+        const gtB = gt !== undefined ? withPrefix(gt) : null;
+        const ltB = lt !== undefined ? withPrefix(lt) : null;
+        const lteB = lte !== undefined ? withPrefix(lte) : null;
+        entries = entries.filter((e) => {
+          const v = [e[eqArr.length]];
+          if (gtB !== null && compareEntry(v, [gtB[eqArr.length]], o1, c1) <= 0) return false;
+          if (ltB !== null && compareEntry(v, [ltB[eqArr.length]], o1, c1) >= 0) return false;
+          if (lteB !== null && compareEntry(v, [lteB[eqArr.length]], o1, c1) > 0) return false;
+          return true;
+        });
+      }
       // a bound on the second column when the leading column is a range (or eq):
       // col2 = { gte, gt, lt, lte, prefix } applies to entry[1]
       if (col3 !== undefined && col3 !== null) {
@@ -1166,6 +1187,7 @@ export function openDatabase(bytes) {
     plan(tableName, constraints = {}, options = {}) {
       const t = find(tableName);
       const cands = [];
+      const deadEnds = [];
       for (const ix of indexesFor(tableName)) {
         if (!ix.columns || ix.columns.length === 0) continue;
         if (!ix.orders || ix.orders.length === 0) continue;
@@ -1181,7 +1203,14 @@ export function openDatabase(bytes) {
         if (constraints.col3 !== undefined && ix.columns.length < 3) continue;
         try {
           const got = this.seek(ix.name, constraints);
-          if (got.length === 0) continue; // this index cannot serve the bounds
+          // A descent that returns 0 rows is still a usable plan: the index can
+          // serve the bounds and the answer is genuinely empty. It used to be
+          // dropped silently, so a truly empty intersection never reached the
+          // histogram-chain fallback and plan() returned no candidate at all.
+          // Keep it out of the ranked list (a 0-row index must not displace a
+          // real candidate), but remember it and surface it when nothing else
+          // survives — see `deadEnds` below.
+          const deadEnd = got.length === 0;
           const stats = indexStats(bytes, header, ix.rootPage);
           const hist = statsCache && statsCache.indexes[ix.name] ? statsCache.indexes[ix.name] : null;
           const fromStats = hist ? estimateMatchedFromStats(hist, constraints, ix, stats) : null;
@@ -1367,12 +1396,13 @@ export function openDatabase(bytes) {
             estMatched = estimateMatched(stats, constraints, ix); source = 'key-rank';
           }
           const estimatedPagesRead = (stats.height - 1) + Math.max(1, Math.ceil(estMatched / stats.entriesPerLeaf));
-          cands.push({
+          const cand = {
             kind: 'index', name: ix.name, columns: ix.columns.slice(),
             estimatedPagesRead, estimatedMatched: estMatched, estimateSource: source,
             measuredPagesRead: got.pagesRead, matched: got.length,
             stats: { entries: stats.entries, height: stats.height, entriesPerLeaf: stats.entriesPerLeaf },
-          });
+          };
+          if (deadEnd) { cand.deadEnd = true; deadEnds.push(cand); } else cands.push(cand);
         } catch { /* cannot serve these constraints */ }
       }
       if (t.rowidAlias !== -1 && typeof constraints.eq === 'number') {
@@ -1387,6 +1417,14 @@ export function openDatabase(bytes) {
       }
       const key = options.measured ? (c) => c.measuredPagesRead : (c) => c.estimatedPagesRead;
       cands.sort((a, b) => key(a) - key(b) || b.matched - a.matched || String(a.name).localeCompare(String(b.name)));
+      if (cands.length === 0 && deadEnds.length > 0) {
+        // every index descent returned 0 rows: an empty intersection is a plan,
+        // not a missing plan. Rank the dead ends and return the best one; its
+        // estimate is whatever the stats chain produced (the recorded gap) and
+        // `matched: 0` plus `deadEnd: true` is the measurement.
+        deadEnds.sort((a, b) => key(a) - key(b) || String(a.name).localeCompare(String(b.name)));
+        return deadEnds;
+      }
       return cands;
     },
     /** Alias for plan(). */
