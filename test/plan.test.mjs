@@ -905,3 +905,57 @@ test('slice 33: a dead-end candidate estimates 0 and keeps the chain figure visi
   assert.ok(!ok.deadEnd && ok.matched > 0 && ok.estimatedMatched > 0);
   assert.equal(ok.chainEstimate, undefined);
 });
+
+test('slice 34: eqAny on the second column with an eq prefix — a=v AND (b=v1 OR b=v2)', () => {
+  // comp.db idx_m_ab: g3 has 15 distinct b values, 6 rows each; k023 and
+  // k033 are each 6 rows, so their union is 12.
+  const db = openDatabase(load('comp.db'));
+  db.analyze();
+  const all = db.seek('idx_m_ab', { eq: ['g3'] });
+  const brute = all.filter((e) => e[1] === 'k023' || e[1] === 'k033');
+  assert.equal(brute.length, 12, 'the fixture really has 12 rows for g3 AND (k023 OR k033)');
+  const got = db.seek('idx_m_ab', { eq: ['g3'], eqAny: ['k023', 'k033'] });
+  assert.equal(got.length, 12, 'prefix + OR on the second column');
+  assert.equal(got.pagesRead, db.seek('idx_m_ab', { eq: ['g3', 'k023'] }).pagesRead
+    + db.seek('idx_m_ab', { eq: ['g3', 'k033'] }).pagesRead, 'two descents, pages summed');
+  // three OR values on the second column
+  const three = db.seek('idx_m_ab', { eq: ['g3'], eqAny: ['k023', 'k033', 'k043'] });
+  assert.equal(three.length, 18);
+  // plan() sums the per-value estimates: 6 + 6
+  const p = db.plan('m', { eq: ['g3'], eqAny: ['k023', 'k033'] })[0];
+  assert.equal(p.name, 'idx_m_ab');
+  assert.equal(p.estimatedMatched, 12);
+  assert.equal(p.matched, 12);
+  const p3 = db.plan('m', { eq: ['g3'], eqAny: ['k023', 'k033', 'k043'] })[0];
+  assert.equal(p3.estimatedMatched, 18);
+  assert.equal(p3.matched, 18);
+  // a duplicated value is one descent, not two: rows and estimate both 6
+  const dup = db.plan('m', { eq: ['g3'], eqAny: ['k023', 'k023'] })[0];
+  assert.equal(dup.matched, 6);
+  assert.equal(dup.estimatedMatched, 6);
+  // a prefix value that is not present is still a dead end, not a wrong answer
+  const miss = db.plan('m', { eq: ['g3'], eqAny: ['k999', 'k998'] })[0];
+  assert.equal(miss.matched, 0);
+  assert.equal(miss.estimatedMatched, 0);
+  assert.equal(miss.deadEnd, true);
+});
+
+test('slice 34: eqAny values normalize like an eq array (scalar vs array, duplicate sum)', () => {
+  const db = openDatabase(load('comp.db'));
+  db.analyze();
+  // `eqAny: ['g3']` must estimate like `eq: ['g3']` (90), not like the
+  // scalar `eq: 'g3'` (91, a different stat1 branch) — recorded, not tuned.
+  const arr = db.plan('m', { eq: ['g3'] })[0];
+  assert.equal(arr.estimatedMatched, 90);
+  const any1 = db.plan('m', { eqAny: ['g3'] })[0];
+  assert.equal(any1.estimatedMatched, 90);
+  assert.equal(any1.matched, 90);
+  // a duplicated OR value must not add its estimate twice
+  const dup = db.plan('m', { eqAny: ['g3', 'g3'] })[0];
+  assert.equal(dup.matched, 90);
+  assert.equal(dup.estimatedMatched, 90);
+  // the array form still works as before
+  const both = db.plan('m', { eqAny: [['g3'], ['g5']] })[0];
+  assert.equal(both.estimatedMatched, 180);
+  assert.equal(both.matched, 180);
+});

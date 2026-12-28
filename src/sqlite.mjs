@@ -972,10 +972,17 @@ export function openDatabase(bytes) {
       // returned twice for two different leading values, but a self-join style
       // duplicate is still removed). Estimates are summed by the caller.
       if (Array.isArray(eqAny) && eqAny.length > 0) {
+        // With an `eq` prefix this is `a = v AND (b = v1 OR b = v2)`: each
+        // descent fixes the prefix and one OR value on the next column.
+        const eqPrefix = eq === undefined || eq === null ? null : (Array.isArray(eq) ? eq : [eq]);
         const out = []; const seen = new Set();
         let pagesRead = 0; let visited = 0; let skipped = 0;
         for (const e of eqAny) {
-          const got = this.seek(indexName, { eq: e, gte, gt, lt, lte, prefix, col2, col3 });
+          // values are wrapped as an eq array either way: `eqAny: ['g3']`
+          // must estimate like `eq: ['g3']`, not like the scalar `eq: 'g3'`
+          // (which took a different stat1 branch, 91 vs 90 on comp.db).
+          const eqOne = eqPrefix ? [...eqPrefix, e] : (Array.isArray(e) ? e : [e]);
+          const got = this.seek(indexName, { eq: eqOne, gte, gt, lt, lte, prefix, col2, col3 });
           pagesRead += got.pagesRead; visited += got.visited; skipped += got.skipped;
           for (const r of got) {
             const k = r.map((v) => (v instanceof Uint8Array ? `b:${v.join(',')}` : String(v))).join('\u0000');
@@ -1420,9 +1427,17 @@ export function openDatabase(bytes) {
             // OR of equalities: the estimate is the sum of the per-value
             // estimates (each value is a separate descent; the rows are
             // deduped by seek, the estimates add up linearly).
-            let sum = 0;
+            const eqPrefix = constraints.eq === undefined || constraints.eq === null ? null
+              : (Array.isArray(constraints.eq) ? constraints.eq : [constraints.eq]);
+            let sum = 0; const seenVals = new Set();
             for (const e of constraints.eqAny) {
-              const sub = this.plan(tableName, { ...constraints, eqAny: undefined, eq: e })[0];
+              // a duplicated OR value is the same descent, so it must not
+              // add its estimate twice (rows are deduped by seek).
+              const vk = JSON.stringify(Array.isArray(e) ? e : [e]);
+              if (seenVals.has(vk)) continue;
+              seenVals.add(vk);
+              const eqOne = eqPrefix ? [...eqPrefix, e] : (Array.isArray(e) ? e : [e]);
+              const sub = this.plan(tableName, { ...constraints, eqAny: undefined, eq: eqOne })[0];
               if (sub && sub.kind === 'index' && sub.name === ix.name) sum += sub.estimatedMatched;
             }
             estMatched = sum;
