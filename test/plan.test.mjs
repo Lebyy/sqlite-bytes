@@ -1315,3 +1315,116 @@ test('slice 39: WITHOUT ROWID anyOf across two indexes — union dedupes by PK, 
   }
   assert.equal(rcases, 12);
 });
+
+test('slice 40: WITHOUT ROWID dead-end and cross-index union branches return right rows (probe 90 cases, 0 wrong)', () => {
+  // The recorded gap was "a WITHOUT ROWID branch that only survives as a
+  // dead-end, or picks a different index than another branch, falls back to
+  // the single-index candidate". Probe on wr2.db: 90 cases across (a) a dead
+  // branch + one live branch on idx_w_b only, (b) a 3-branch case with one
+  // dead + two live on different indexes (all three dead positions), and
+  // (c) reversed branch order. Rows were right in every case before any code
+  // changed — so no fix, only assertions.
+  const db = openDatabase(load('wr2.db'));
+  db.analyze();
+  const rows = db.rows('w');
+  const A = [...new Set(rows.map((r) => r[1]))];
+  const B = [...new Set(rows.map((r) => r[2]))];
+  const brute = (cons) => rows.filter((r) => cons.anyOf.some((b) => {
+    if (b.eq !== undefined) return r[1] === b.eq[0] || r[2] === b.eq[0];
+    return r[1] >= b.gte && r[1] < (b.lt ?? '\uffff');
+  })).length;
+  const best = (cons) => {
+    const p = db.plan('w', cons);
+    return p.length ? Math.max(0, ...p.map((c) => c.matched)) : 0;
+  };
+  let cases = 0;
+  // (a) dead branch + one live branch on idx_w_b only, both orders
+  for (const b of [...B, 'x9']) for (const order of [0, 1]) {
+    const cons = order === 0 ? { anyOf: [{ eq: ['NOPE'] }, { eq: [b] }] } : { anyOf: [{ eq: [b] }, { eq: ['NOPE'] }] };
+    assert.equal(best(cons), brute(cons), JSON.stringify(cons));
+    cases += 1;
+  }
+  // (b) one dead + two live on different indexes, all three dead positions
+  for (const a of A) for (const b of B) for (const pos of [0, 1, 2]) {
+    const br = [{ eq: [a] }, { eq: [b] }]; br.splice(pos, 0, { eq: ['NOPE'] });
+    assert.equal(best({ anyOf: br }), brute({ anyOf: br }), JSON.stringify(br));
+    cases += 1;
+  }
+  // (c) reversed branch order of two live branches on different indexes
+  for (const a of A) for (const b of B) {
+    for (const cons of [{ anyOf: [{ eq: [b] }, { eq: [a] }] }, { anyOf: [{ eq: [a] }, { eq: [b] }] }]) {
+      assert.equal(best(cons), brute(cons), JSON.stringify(cons));
+      cases += 1;
+    }
+  }
+  assert.equal(cases, 90);
+  // the specific case named in the pulse: dead + x1, live branch only on idx_w_b
+  const p = db.plan('w', { anyOf: [{ eq: ['NOPE'] }, { eq: ['x1'] }] });
+  assert.equal(p[0].kind, 'union');
+  assert.equal(p[0].name, 'idx_w_a + idx_w_b');
+  assert.equal(p[0].matched, 1);
+  assert.equal(p[0].estimatedMatched, 1, 'dead branch estimate 0 + live branch 1');
+  assert.deepEqual(p[0].branches.map((b) => [b.index, b.matched]), [['idx_w_a', 0], ['idx_w_b', 1]]);
+  // reversed
+  const rev = db.plan('w', { anyOf: [{ eq: ['x1'] }, { eq: ['NOPE'] }] })[0];
+  assert.equal(rev.name, 'idx_w_b + idx_w_a');
+  assert.equal(rev.matched, 1);
+});
+
+test('slice 40: positional eq branches that hit no index still return right rows (88 cases, 0 wrong)', () => {
+  // `eq` is POSITIONAL: the value is matched against the leading column of
+  // each index (a or b here), never against the non-indexed column c. A
+  // probe that assumed "any column" reported 52 "wrong" of 64; with the
+  // positional brute force the union is right in all 88 cases, including
+  // values that exist only in column c (they match nothing and must not
+  // cancel the other branch).
+  const db = openDatabase(load('wr2.db'));
+  db.analyze();
+  const rows = db.rows('w');
+  const brute = (cons) => rows.filter((r) => cons.anyOf.some((b) => r[1] === b.eq[0] || r[2] === b.eq[0])).length;
+  const best = (cons) => {
+    const p = db.plan('w', cons);
+    return p.length ? Math.max(0, ...p.map((c) => c.matched)) : 0;
+  };
+  let cases = 0;
+  for (const v of ['c1', 'c2', 'c3', 'c4', 'x1', 'x2', 'x3', 'x4', 'apple', 'banana', 'NOPE']) {
+    for (const v2 of ['x1', 'x2', 'apple', 'NOPE']) for (const pos of [0, 1]) {
+      const cons = pos === 0 ? { anyOf: [{ eq: [v] }, { eq: [v2] }] } : { anyOf: [{ eq: [v2] }, { eq: [v] }] };
+      assert.equal(best(cons), brute(cons), JSON.stringify(cons));
+      cases += 1;
+    }
+  }
+  assert.equal(cases, 88);
+  // a non-indexed-only value alone matches nothing, and dead candidates are surfaced
+  assert.equal(db.plan('w', { eq: ['c1'] }).every((c) => c.matched === 0 && c.deadEnd), true);
+});
+
+test('slice 40: union measuredPagesRead is the SUM of branch descents, not distinct pages (observation, not a fix)', () => {
+  // Instrumented probe (a temporary page() hook, removed after measuring):
+  //   wr2 overlap apple OR x1        summed 2, distinct pages 2 (roots 3, 4)
+  //   wr2 dead + apple + x1          summed 3, distinct 2 (idx_w_a read twice)
+  //   indexes rowid=1 OR name=apple  summed 2, distinct 2 (roots 2, 3)
+  //   indexes rowid=1 OR apple OR B2  summed 3, distinct 3 (roots 2, 3, 4)
+  // So the union page count is exact for one-branch-per-index, and
+  // over-counts a repeated index (the same B-tree descended twice). It is
+  // recorded here as an observation; `distinct` is not exposed by the API.
+  const db = openDatabase(load('wr2.db'));
+  db.analyze();
+  const overlap = db.plan('w', { anyOf: [{ eq: ['apple'] }, { eq: ['x1'] }] })[0];
+  assert.equal(overlap.kind, 'union');
+  assert.equal(overlap.matched, 1, 'overlap deduped by PK');
+  assert.equal(overlap.estimatedMatched, 2, 'summed branch estimates — recorded upper bound');
+  assert.equal(overlap.measuredPagesRead, 2, 'one page per index descent; distinct = 2');
+  const repeated = db.plan('w', { anyOf: [{ eq: ['NOPE'] }, { eq: ['apple'] }, { eq: ['x1'] }] })[0];
+  assert.equal(repeated.name, 'idx_w_a + idx_w_a + idx_w_b');
+  assert.equal(repeated.matched, 1);
+  assert.equal(repeated.measuredPagesRead, 3, 'sum of 3 descents while only 2 distinct pages were touched');
+  const dbi = openDatabase(load('indexes.db'));
+  dbi.analyze();
+  const rowidOverlap = dbi.plan('items', { anyOf: [{ eq: 1 }, { eq: ['apple'] }] })[0];
+  assert.equal(rowidOverlap.matched, 1);
+  assert.equal(rowidOverlap.measuredPagesRead, 2, 'table page + index page; distinct = 2');
+  const three = dbi.plan('items', { anyOf: [{ eq: 1 }, { eq: ['apple'] }, { eq: ['B2'] }] })[0];
+  assert.equal(three.matched, 2);
+  assert.equal(three.measuredPagesRead, 3, 'three distinct roots; distinct = 3');
+});
