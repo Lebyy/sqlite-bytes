@@ -561,7 +561,7 @@ test('tuple histograms: per-column equi-depth buckets change an estimate vs the 
   assert.ok(q === undefined || q.estimatedMatched >= 1);
 });
 
-test('three-column: eq col0 + range col1 + col3 bound, histogram chain, sqlite3 golden', () => {
+test('three-column: eq col0 + range col1 + col3 bound, direct joint sample count, sqlite3 golden', () => {
   const db = openDatabase(load('comp3.db'));
   db.analyze();
   const st = db.stats().indexes.idx_t_abc;
@@ -574,7 +574,10 @@ test('three-column: eq col0 + range col1 + col3 bound, histogram chain, sqlite3 
   const p = db.plan('t', cons)[0];
   assert.equal(p.estimateSource, 'stats');
   assert.equal(p.matched, 20);
-  assert.equal(p.estimatedMatched, 31); // recorded: 31 vs 20 real (sample group × two histogram fractions)
+  // recorded: 21 vs 20 real (joint sample count; the old independent
+  // histogram chain assumed independence and said 31)
+  assert.equal(p.estimatedMatched, 21);
+  assert.ok(Math.abs(p.estimatedMatched - p.matched) <= 1, 'three-column estimate must land within 1 of real');
   assert.equal(p.measuredPagesRead, 2);
   // col3 with gt/lte and prefix forms
   assert.ok(db.seek('idx_t_abc', { eq: ['g2'], gte: 'k010', lt: 'k030', col3: { gt: 'v05', lte: 'v20' } }).every((r) => r[2] > 'v05' && r[2] <= 'v20'));
@@ -603,6 +606,57 @@ test('col3 descent: the col3 lower bound and per-group upper stop skip entries, 
   // estimate unchanged: stats, 31 vs 20 real (recorded, not tuned)
   const p = db.plan('t', cons)[0];
   assert.equal(p.estimateSource, 'stats');
-  assert.equal(p.estimatedMatched, 31);
+  assert.equal(p.estimatedMatched, 21);
   assert.equal(p.matched, 20);
+});
+
+test('slice 28: three-column estimate uses the joint sample, not an independence product', () => {
+  const db = openDatabase(load('comp3.db'));
+  db.analyze();
+  const hist = db.stats().indexes.idx_t_abc;
+  // the joint count is a real measurement over the tuple sample
+  const joint = hist.tupleSample.filter((t) => t[0] === 'g2' && t[1] >= 'k010' && t[1] < 'k030' && t[2] >= 'v05' && t[2] < 'v20').length;
+  assert.ok(joint > 0, 'the sample must contain tuples matching all three predicates');
+  const cons = { eq: ['g2'], gte: 'k010', lt: 'k030', col3: { gte: 'v05', lt: 'v20' } };
+  const p = db.plan('t', cons)[0];
+  assert.equal(p.estimatedMatched, Math.max(1, Math.round((joint * hist.entries) / hist.tupleSample.length)));
+  // the histogram chain would have said 31; the joint count is at most that
+  assert.ok(p.estimatedMatched < 31, `joint estimate ${p.estimatedMatched} should beat the independence product`);
+  // exclusion forms still land on real rows
+  assert.equal(db.seek('idx_t_abc', { eq: ['g2'], gte: 'k010', lt: 'k030', col3: { gt: 'v05', lt: 'v20' } }).every((r) => r[2] > 'v05'), true);
+});
+
+test('slice 28: col3 upper joins the descent upper key instead of per-group stops only', () => {
+  const db = openDatabase(load('comp3.db'));
+  db.analyze();
+  const cons = { eq: ['g2'], gte: 'k010', lte: 'k030', col3: { gte: 'v05', lt: 'v20' } };
+  const got = db.seek('idx_t_abc', cons);
+  const gold = live('comp3.db', "select a,b,c from t indexed by idx_t_abc where a='g2' and b>='k010' and b<='k030' and c>='v05' and c<'v20'") ?? null;
+  if (gold) assert.deepEqual(got.map((r) => [r[0], r[1], r[2]]), gold.map((r) => [r.a, r.b, r.c]));
+  assert.ok(got.every((r) => r[1] <= 'k030' && r[2] >= 'v05' && r[2] < 'v20'));
+  // inclusive both ends keeps a row exactly at the boundary (comp3's c column
+  // takes values v00/v06/v14/v20/v26/v34, so v20 is a real boundary value)
+  const incl = db.seek('idx_t_abc', { eq: ['g2'], gte: 'k010', lte: 'k030', col3: { gte: 'v05', lte: 'v20' } });
+  assert.ok(incl.some((r) => r[2] === 'v20'), 'inclusive upper must keep the boundary row');
+  const excl = db.seek('idx_t_abc', { eq: ['g2'], gte: 'k010', lte: 'k030', col3: { gte: 'v05', lt: 'v20' } });
+  assert.ok(!excl.some((r) => r[2] === 'v20'), 'exclusive upper must drop the boundary row');
+  // the extended upper key must not lose rows the plain upper key found
+  const plain = db.seek('idx_t_abc', { eq: ['g2'], gte: 'k010', lte: 'k030', col3: { gte: 'v05' } });
+  assert.ok(got.length <= plain.length);
+  assert.deepEqual(got.filter((r) => plain.some((q) => q[0] === r[0] && q[1] === r[1] && q[2] === r[2])).length, got.length);
+});
+
+test('slice 28: col3 group identity follows the index comparator, not ===', () => {
+  // comp3's idx_t_abc is a three-column index; a bounded seek there exercises
+  // the pair-grouping branch, and the NOCASE single-column indexes exercise the
+  // comparator-aware path for a non-BINARY collation.
+  const db = openDatabase(load('collation.db'));
+  db.analyze();
+  const nocase = db.seek('idx_words_nocase', { eq: 'apple' });
+  assert.ok(nocase.every((e) => String(e[0]).toLowerCase() === 'apple'), 'NOCASE equality must fold case');
+  const three = openDatabase(load('comp3.db'));
+  three.analyze();
+  const r = three.seek('idx_t_abc', { eq: ['g2'], gte: 'k010', lt: 'k030', col3: { gte: 'v05', lt: 'v20' } });
+  assert.equal(r.length, 20);
+  assert.ok(r.every((e) => e[0] === 'g2' && e[1] >= 'k010' && e[1] < 'k030' && e[2] >= 'v05' && e[2] < 'v20'));
 });

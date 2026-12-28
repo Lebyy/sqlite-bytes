@@ -499,7 +499,13 @@ function scanIndex(bytes, header, rootPage, lower, upper, prefix, orders, upperE
         // col2, so once col2 passes col3's upper bound the rest of that pair
         // group can be skipped (the col2 order restarts when col1 changes).
         if (col3Upper !== null && first.length >= 3) {
-          const samePair = prevKey2Seen && first[0] === prevKey2[0] && first[1] === prevKey2[1];
+          // pair identity must use the index comparators, not ===: under NOCASE
+          // 'A' and 'a' are one group, and DESC indexes reverse the order.
+          const c0 = comparatorFor(collations && collations[0]).compare;
+          const c1 = comparatorFor(collations && collations[1]).compare;
+          const samePair = prevKey2Seen
+            && c0(first[0], prevKey2[0]) === 0
+            && c1(first[1], prevKey2[1]) === 0;
           if (samePair) {
             const c = compareEntry([first[2]], [col3Upper.value], [col3Upper.order ?? 1], [col3Upper.collation ?? 'BINARY']);
             if (c > 0 || (c === 0 && !col3Upper.inclusive)) { skipped += 1; continue; }
@@ -1003,13 +1009,29 @@ export function openDatabase(bytes) {
         const base = Array.isArray(scanLower) ? scanLower.slice() : [scanLower];
         if (base.length >= 2) scanLower = [...base.slice(0, 2), col3Lower.value];
       }
+      // col3 upper into the descent: with eq on col0 and a bound on col1 the
+      // upper key [col0, col1Upper] is extended to [col0, col1Upper, col3Upper].
+      // Every entry with col1 strictly below col1Upper compares smaller than
+      // that key, so the scan can stop there instead of walking the tail of
+      // each (col0, col1) group. The bound is inclusive only when both the col1
+      // and col3 bounds include their endpoints.
+      let scanUpper = upper;
+      let scanUpperExclusive = upper === undefined ? true : !(lte !== undefined && lte !== null);
+      if (col3Upper && eqArr && eqArr.length >= 1 && upper !== undefined) {
+        const base = Array.isArray(upper) ? upper.slice() : [upper];
+        if (base.length === 2) {
+          scanUpper = [...base, col3Upper.value];
+          const col1Incl = lte !== undefined && lte !== null;
+          scanUpperExclusive = !(col1Incl && col3Upper.inclusive);
+        }
+      }
       let col2Upper = null;
       if (col2 && col2 !== null && ix.columns.length >= 2) {
         if (col2.lt !== undefined) col2Upper = { value: col2.lt, inclusive: false, order: orders[1] ?? 1, collation: collations[1] ?? 'BINARY' };
         else if (col2.lte !== undefined) col2Upper = { value: col2.lte, inclusive: true, order: orders[1] ?? 1, collation: collations[1] ?? 'BINARY' };
       }
       const inclusiveUpper = lte !== undefined && lte !== null;
-      const scan = scanIndex(bytes, header, ix.rootPage, scanLower, upper, prefix ?? null, orders, !inclusiveUpper, collations, col2Upper, col3Upper);
+      const scan = scanIndex(bytes, header, ix.rootPage, scanLower, scanUpper, prefix ?? null, orders, scanUpperExclusive, collations, col2Upper, col3Upper);
       let entries = scan.entries;
       // gt excludes the bound itself; eq keeps only exact leading-column matches
       if (gt !== undefined && gt !== null) {
@@ -1185,26 +1207,56 @@ export function openDatabase(bytes) {
             estMatched = hits === 0 ? 1 : Math.max(1, Math.round((hits * stats.entries) / hist.tupleSample.length));
             source = 'stats';
           } else if (eqIsArray && constraints.col3 && hist && hist.tupleHistograms && hist.tupleHistograms.length >= 3) {
-            // three-column chain: eq on col0, range/prefix on col1, bound on col2.
-            // sample matches for the eq prefix, then histogram fractions for
-            // col1 and col2 (bucket overlap with linear interpolation).
+            // three-column: eq on col0, range/prefix on col1, bound on col2.
+            // Count the sample tuples that satisfy all three predicates and
+            // scale by entries/sample — a direct measurement of the joint
+            // distribution. The per-column histogram chain (f1 × f2 × group)
+            // assumes independence and over-estimates when the columns are
+            // correlated, so it is only the fallback when the sample has no
+            // matching tuple at all.
             const cmpEq = comparatorFor(ix.collations && ix.collations[0]).compare;
+            const cmp1 = comparatorFor(ix.collations && ix.collations[1]).compare;
+            const cmp2 = comparatorFor(ix.collations && ix.collations[2]).compare;
+            const bLo = constraints.gte ?? constraints.gt;
+            const bHi = constraints.lt ?? constraints.lte;
+            const bLoIncl = constraints.gte !== undefined || constraints.gt === undefined;
+            const bHiIncl = constraints.lte !== undefined || constraints.lt === undefined;
+            const c3 = constraints.col3;
+            const cLo = c3.gte ?? c3.gt ?? undefined;
+            const cHi = c3.lt ?? c3.lte ?? undefined;
+            const cLoIncl = c3.gte !== undefined || c3.gt === undefined;
+            const cHiIncl = c3.lte !== undefined || c3.lt === undefined;
+            const inRange = (cmp, v, lo, hi, loIncl, hiIncl) => {
+              if (lo !== undefined) { const d = cmp(v, lo); if (d < 0 || (d === 0 && !loIncl)) return false; }
+              if (hi !== undefined) { const d = cmp(v, hi); if (d > 0 || (d === 0 && !hiIncl)) return false; }
+              return true;
+            };
             const groupHits = hist.tupleSample.filter((t) => {
               if (cmpEq(t[0], constraints.eq[0]) !== 0) return false;
               for (let i = 1; i < eqCols; i += 1) if (comparatorFor(ix.collations && ix.collations[i]).compare(t[i], constraints.eq[i]) !== 0) return false;
               return true;
             }).length;
-            const cmp1 = comparatorFor(ix.collations && ix.collations[1]).compare;
-            const cmp2 = comparatorFor(ix.collations && ix.collations[2]).compare;
-            const f1 = histogramRangeFraction(hist.tupleHistograms[1], constraints.gte ?? constraints.gt ?? undefined, constraints.lt ?? constraints.lte ?? undefined, { loInclusive: constraints.gte !== undefined || constraints.gt === undefined, hiInclusive: constraints.lte !== undefined, cmp: cmp1, total: hist.tupleSample.length });
-            const f2 = histogramRangeFraction(hist.tupleHistograms[2], constraints.col3.gte ?? constraints.col3.gt ?? undefined, constraints.col3.lt ?? constraints.col3.lte ?? undefined, { loInclusive: constraints.col3.gte !== undefined || constraints.col3.gt === undefined, hiInclusive: constraints.col3.lte !== undefined, cmp: cmp2, total: hist.tupleSample.length });
-            if (f1 !== null && f2 !== null) {
-              const groupScaled = groupHits * (stats.entries / hist.tupleSample.length);
-              estMatched = Math.max(1, Math.round(groupScaled * f1 * f2));
+            const jointHits = hist.tupleSample.filter((t) => {
+              if (cmpEq(t[0], constraints.eq[0]) !== 0) return false;
+              for (let i = 1; i < eqCols; i += 1) if (comparatorFor(ix.collations && ix.collations[i]).compare(t[i], constraints.eq[i]) !== 0) return false;
+              if (!inRange(cmp1, t[1], bLo, bHi, bLoIncl, bHiIncl)) return false;
+              if (c3.prefix !== undefined && c3.prefix !== null && !(typeof t[2] === 'string' && t[2].startsWith(c3.prefix))) return false;
+              return inRange(cmp2, t[2], cLo, cHi, cLoIncl, cHiIncl);
+            }).length;
+            if (jointHits > 0) {
+              estMatched = Math.max(1, Math.round((jointHits * stats.entries) / hist.tupleSample.length));
               source = 'stats';
             } else {
-              estMatched = Math.max(1, Math.round(stats.entries * leadingFraction(constraints) * col2Fraction(constraints.col3, ix.orders[2] ?? 1)));
-              source = 'stats';
+              const f1 = histogramRangeFraction(hist.tupleHistograms[1], bLo, bHi, { loInclusive: bLoIncl, hiInclusive: bHiIncl, cmp: cmp1, total: hist.tupleSample.length });
+              const f2 = histogramRangeFraction(hist.tupleHistograms[2], cLo, cHi, { loInclusive: cLoIncl, hiInclusive: cHiIncl, cmp: cmp2, total: hist.tupleSample.length });
+              if (f1 !== null && f2 !== null && groupHits > 0) {
+                const groupScaled = groupHits * (stats.entries / hist.tupleSample.length);
+                estMatched = Math.max(1, Math.round(groupScaled * f1 * f2));
+                source = 'stats';
+              } else {
+                estMatched = Math.max(1, Math.round(stats.entries * leadingFraction(constraints) * col2Fraction(constraints.col3, ix.orders[2] ?? 1)));
+                source = 'stats';
+              }
             }
           } else if (!hasEqOnly && eqIsArray && hist && hist.tupleSample && hist.tupleSample.length > 0) {
             // eq on the leading k columns + a range/prefix on the next column:
