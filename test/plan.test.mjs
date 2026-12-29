@@ -1552,3 +1552,99 @@ test('slice 41: a same-index anyOf stays out of the union gate by construction �
   }
   assert.equal(cases, 160);
 });
+
+test('slice 42: sqlite_stat1 is the equality estimate source on comp.db and the ten recorded cases do not move', () => {
+  // The persisted ANALYZE row for comp.db is verbatim `m|idx_m_ab|900 90 6`:
+  // 900 rows, 90 rows per distinct a, 6 rows per distinct (a,b). The planner
+  // already reads it (db.readSqliteStat1()) and prefers it for pure eq
+  // arrays; without it the same query is 90 from the sample. Probe over the
+  // ten recorded cases: stat1 moves ZERO of the eleven estimates (the only
+  // difference is estimateSource stats -> sqlite_stat1 on eq:['g3']).
+  const db = openDatabase(load('comp.db'));
+  const s1 = db.readSqliteStat1();
+  assert.equal(s1.get('idx_m_ab').stat, '900 90 6');
+  assert.deepEqual(s1.get('idx_m_ab').prefixAvgs, [90, 6]);
+  const one = db.plan('m', { eq: ['g3'] })[0];
+  assert.equal(one.estimateSource, 'sqlite_stat1');
+  assert.equal(one.estimatedMatched, 90);
+  assert.equal(one.matched, 90);
+  const cases = [
+    ['comp3.db', 't', { eq: ['g2'], gte: 'k010', lt: 'k030', col3: { gte: 'v05', lt: 'v20' } }, 21, 20],
+    ['comp.db', 'm', { eq: ['g3'] }, 90, 90],
+    ['comp.db', 'm', { eq: ['g3'], gte: 'k020', lt: 'k030' }, 6, 6],
+    ['comp.db', 'm', { eq: ['g3'], gte: 'k140', lt: 'k150' }, 6, 6],
+    ['comp.db', 'm', { eq: ['g3'], gte: 'k000', lt: 'k010' }, 8, 6],
+    ['comp.db', 'm', { gte: 'g3', lt: 'g5', col2: { gte: 'k020', lt: 'k030' } }, 12, 12],
+    ['comp.db', 'm', { gte: 'g3', lt: 'g5' }, 183, 180],
+    ['rare.db', 'r', { eq: ['rare'], gte: 'k000', lt: 'k100' }, 2, 3],
+    ['comp4.db', 't', { eq: ['g0900'], gte: 'k000', col3: { gte: 'v01', lt: 'v02' } }, 1, 1],
+    ['comp5.db', 't', { eq: ['g010'], gte: 'k150', col3: { gte: 'v245' } }, 1, 5],
+    ['comp6.db', 't', { eq: ['g599'], gte: 'k07', col3: { gte: 'v10' } }, 0, 0],
+  ];
+  for (const [f, t, c, est, rows] of cases) {
+    const a = openDatabase(load(f)); a.analyze();
+    const b = openDatabase(load(f)); b.readSqliteStat1(); b.analyze();
+    const pa = a.plan(t, c)[0]; const pb = b.plan(t, c)[0];
+    assert.equal(pa.matched, rows, `${f} rows`);
+    assert.equal(pb.matched, rows, `${f} rows with stat1`);
+    assert.equal(pa.estimatedMatched, est, `${f} analyze-only estimate`);
+    assert.equal(pb.estimatedMatched, est, `${f} stat1 estimate`);
+    assert.equal(pa.name, pb.name, `${f} index unchanged`);
+  }
+  // stat1 present in the file but NOT loaded: plan() still falls back to the
+  // key-rank guess — an honest gap, not a fix (probe: eq:['g3'] est 225 vs 90)
+  const plain = openDatabase(load('comp.db'));
+  const p = plain.plan('m', { eq: ['g3'] })[0];
+  assert.equal(p.estimateSource, 'key-rank');
+  assert.equal(p.estimatedMatched, 225);
+});
+
+test('slice 42: stale ANALYZE — a stat1 row that predates 39k inserted rows', () => {
+  // staleflip.db: 1000 rows analyzed (`s|idx_s_stale|1000 10`), then
+  // idx_s_fresh created and 39,000 rows with a='a5' inserted, no re-ANALYZE.
+  // Truth: 39,010 rows have a='a5'. The stale stat1 row says 10 rows/key.
+  const db = openDatabase(load('staleflip.db'));
+  const s1 = db.readSqliteStat1();
+  assert.equal(s1.get('idx_s_stale').stat, '1000 10');
+  assert.equal(s1.has('idx_s_fresh'), false); // created after ANALYZE
+  db.analyze();
+  const p = db.plan('s', { eq: ['a5'] });
+  // rows are right, the estimate is off by ~3900x — stale stat1 is the source
+  assert.equal(p[0].matched, 39010);
+  assert.equal(p[0].estimateSource, 'sqlite_stat1');
+  assert.equal(p[0].estimatedMatched, 10);
+  // with stat1 loaded the stale index outranks the fresh one (2 est pages vs
+  // 3), and that is the wrong index: sqlite3 EQP picks idx_s_fresh.
+  assert.equal(p[0].name, 'idx_s_stale');
+  assert.equal(p.find((c) => c.name === 'idx_s_fresh').estimateSource, 'stats');
+  // without stat1 (analyze only) both indexes estimate 400 and the fresh one
+  // is chosen by the name tie-break — the stale row is what flips it.
+  const fresh = openDatabase(load('staleflip.db'));
+  fresh.analyze();
+  const q = fresh.plan('s', { eq: ['a5'] });
+  assert.equal(q[0].name, 'idx_s_fresh');
+  assert.equal(q[0].estimatedMatched, 400);
+  assert.equal(q[0].matched, 39010);
+  // and the sqlite3 plan on the same file agrees with the fresh index
+  const out = execFileSync('sqlite3', [path.join(here, 'fixtures/staleflip.db'), "explain query plan select * from s where a='a5'"], { encoding: 'utf8' });
+  if (/USING (?:COVERING )?INDEX (\S+)/.test(out)) {
+    assert.match(out, /idx_s_fresh/);
+  }
+});
+
+test('slice 42: a table with no sqlite_stat1 keeps the analyze() sample as its estimate source', () => {
+  // The stat1 half of the recorded gap is already closed (read for equality
+  // and prefix averages); the fixture set splits cleanly: comp.db, comp3.db,
+  // rare.db and stat1.db have sqlite_stat1, the other five do not.
+  for (const [f, has] of [['comp.db', true], ['comp3.db', true], ['rare.db', true], ['stat1.db', true], ['comp4.db', false], ['comp5.db', false], ['comp6.db', false], ['indexes.db', false], ['wr2.db', false]]) {
+    const db = openDatabase(load(f));
+    const s1 = db.readSqliteStat1();
+    assert.equal(s1 !== null, has, `${f} sqlite_stat1 presence`);
+  }
+  const db = openDatabase(load('comp4.db'));
+  db.analyze();
+  const p = db.plan('t', { eq: ['g0900'], gte: 'k000', col3: { gte: 'v01', lt: 'v02' } })[0];
+  assert.equal(p.estimateSource, 'stats');
+  assert.equal(p.estimatedMatched, 1);
+  assert.equal(p.matched, 1);
+});
