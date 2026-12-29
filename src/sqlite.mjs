@@ -1373,7 +1373,20 @@ export function openDatabase(bytes) {
           // For an eq prefix of k columns, avg_k is the average rows per distinct
           // k-prefix — use it when the database has stat1 (more accurate than a
           // key-rank guess, and it is the persisted ANALYZE result).
-          const stat1Prefix = stat1 && eqIsArray ? stat1.prefixAvgs[eqCols - 1] : undefined;
+          // Is the persisted stat1 row still describing the data on disk? The
+          // file carries no timestamp, so compare the row's table count with the
+          // analyze() sample's entry count: a stale ANALYZE (rows inserted
+          // since) disagrees, and trusting it can pick the wrong index
+          // (staleflip.db: stat1 says 1000 rows / 10 per key, the sample sees
+          // 40,000 / 400, truth 39,010 matches). Surface the disagreement on
+          // the candidate and fall back to the sample estimate when stale.
+          const stat1Info = stat1 && hist ? {
+            rows: stat1.rows, avgPerKey: stat1.avgPerKey,
+            sampleEntries: stats.entries, sampleAvgPerKey: stats.entries > 0 ? stats.entries / (hist.distinct || 1) : 0,
+            stale: Math.abs(stat1.rows - stats.entries) > Math.max(1, Math.round(0.1 * stats.entries)),
+          } : undefined;
+          const stat1Fresh = stat1 && (!stat1Info || !stat1Info.stale);
+          const stat1Prefix = stat1Fresh && eqIsArray ? stat1.prefixAvgs[eqCols - 1] : undefined;
           if (stat1Prefix !== undefined && stat1Prefix > 0 && eqIsArray && hasEqOnly) {
             estMatched = Math.max(1, Math.round(stat1Prefix)); source = 'sqlite_stat1';
           } else if (hasEqOnly && eqIsArray && hist && hist.prefixDistinct && hist.prefixDistinct[eqCols - 1] > 0) {
@@ -1531,7 +1544,7 @@ export function openDatabase(bytes) {
             } else if (lo !== undefined || hi !== undefined) frac = 0.25;
             estMatched = Math.max(1, Math.round(perPrefix * frac));
             source = 'stats';
-          } else if (stat1 && hasEqOnly && !ix.unique && eqCols === 1) {
+          } else if (stat1Fresh && hasEqOnly && !ix.unique && eqCols === 1) {
             estMatched = Math.max(1, Math.round(stat1.avgPerKey));
             source = 'sqlite_stat1';
           } else if (fromStats !== null) {
@@ -1587,6 +1600,7 @@ export function openDatabase(bytes) {
             estimatedPagesRead, estimatedMatched: estMatched, estimateSource: source,
             measuredPagesRead: got.pagesRead, matched: got.length,
             stats: { entries: stats.entries, height: stats.height, entriesPerLeaf: stats.entriesPerLeaf },
+            stat1: stat1Info,
           };
           if (deadEnd) {
             // the descent itself measured 0 rows: that is the answer, so the

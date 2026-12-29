@@ -1609,14 +1609,18 @@ test('slice 42: stale ANALYZE — a stat1 row that predates 39k inserted rows', 
   assert.equal(s1.has('idx_s_fresh'), false); // created after ANALYZE
   db.analyze();
   const p = db.plan('s', { eq: ['a5'] });
-  // rows are right, the estimate is off by ~3900x — stale stat1 is the source
+  // slice 42 recorded the stale row being trusted (est 10, idx_s_stale
+  // chosen); slice 43 flags it (stat1.stale) and falls back to the sample:
+  // est 400, idx_s_fresh chosen, matching sqlite3 EQP.
   assert.equal(p[0].matched, 39010);
-  assert.equal(p[0].estimateSource, 'sqlite_stat1');
-  assert.equal(p[0].estimatedMatched, 10);
-  // with stat1 loaded the stale index outranks the fresh one (2 est pages vs
-  // 3), and that is the wrong index: sqlite3 EQP picks idx_s_fresh.
-  assert.equal(p[0].name, 'idx_s_stale');
-  assert.equal(p.find((c) => c.name === 'idx_s_fresh').estimateSource, 'stats');
+  assert.equal(p[0].name, 'idx_s_fresh');
+  assert.equal(p[0].estimateSource, 'stats');
+  assert.equal(p[0].estimatedMatched, 400);
+  const st = p.find((c) => c.name === 'idx_s_stale');
+  assert.equal(st.stat1.stale, true);
+  assert.equal(st.stat1.rows, 1000);
+  assert.equal(st.stat1.sampleEntries, 40000);
+  assert.equal(st.estimateSource, 'stats');
   // without stat1 (analyze only) both indexes estimate 400 and the fresh one
   // is chosen by the name tie-break — the stale row is what flips it.
   const fresh = openDatabase(load('staleflip.db'));
@@ -1647,4 +1651,44 @@ test('slice 42: a table with no sqlite_stat1 keeps the analyze() sample as its e
   assert.equal(p.estimateSource, 'stats');
   assert.equal(p.estimatedMatched, 1);
   assert.equal(p.matched, 1);
+});
+
+test('slice 43: a stale sqlite_stat1 row is flagged on the candidate and no longer trusted for the estimate', () => {
+  // staleflip.db: stat1 row `s|idx_s_stale|1000 10` predates 39,000 inserted
+  // rows (truth 39,010 a='a5', total 40,000). The candidate must carry the
+  // disagreement for the caller (stat1 says 1000 rows / 10 per key, the
+  // analyze() sample sees 40,000 rows / 400 per key) and fall back to the
+  // sample estimate instead of the stale row.
+  const db = openDatabase(load('staleflip.db'));
+  db.readSqliteStat1();
+  db.analyze();
+  const p = db.plan('s', { eq: ['a5'] });
+  const stale = p.find((c) => c.name === 'idx_s_stale');
+  assert.equal(stale.matched, 39010);
+  assert.ok(stale.stat1, 'stat1 info present on the candidate');
+  assert.equal(stale.stat1.rows, 1000);
+  assert.equal(stale.stat1.avgPerKey, 10);
+  assert.equal(stale.stat1.sampleEntries, 40000);
+  assert.equal(stale.stat1.sampleAvgPerKey, 400);
+  assert.equal(stale.stat1.stale, true);
+  // estimate now comes from the sample, not the stale stat1 row
+  assert.equal(stale.estimateSource, 'stats');
+  assert.equal(stale.estimatedMatched, 400);
+  // the fresh index has no stat1 row, so no stat1 info and the sample estimate
+  const fresh = p.find((c) => c.name === 'idx_s_fresh');
+  assert.equal(fresh.stat1, undefined);
+  assert.equal(fresh.estimatedMatched, 400);
+  // the fresh index is now the chosen one (sqlite3 EQP agrees)
+  assert.equal(p[0].name, 'idx_s_fresh');
+  assert.equal(p[0].matched, 39010);
+  // a fresh stat1 row is not flagged and is still the estimate source
+  const c = openDatabase(load('comp.db'));
+  c.readSqliteStat1();
+  c.analyze();
+  const q = c.plan('m', { eq: ['g3'] })[0];
+  assert.equal(q.stat1.stale, false);
+  assert.equal(q.stat1.rows, 900);
+  assert.equal(q.stat1.sampleEntries, 900);
+  assert.equal(q.estimateSource, 'sqlite_stat1');
+  assert.equal(q.estimatedMatched, 90);
 });
